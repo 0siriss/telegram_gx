@@ -38,14 +38,18 @@ object MaxBubbles {
      * от того же автора ([bottomNear] = false); место под него — 8dp сбоку, поэтому у
      * содержимого со стороны хвостика отступ больше.
      */
-    class Bubble(private val out: Boolean, media: Boolean) :
+    class Bubble(private val out: Boolean, media: Boolean, private val view: View, private val background: View) :
         MessageDrawable(if (media) MessageDrawable.TYPE_MEDIA else MessageDrawable.TYPE_TEXT, out, false) {
         var topNear = false
         var bottomNear = false
+        private val viewLocation = IntArray(2)
+        private val backgroundLocation = IntArray(2)
 
         override fun draw(canvas: Canvas) {
-            val b = bounds
-            setTop(0, b.width(), b.height(), topNear, bottomNear)
+            view.getLocationOnScreen(viewLocation)
+            background.getLocationOnScreen(backgroundLocation)
+            setTop(viewLocation[1] - backgroundLocation[1], background.width.coerceAtLeast(1),
+                background.height.coerceAtLeast(1), topNear, bottomNear)
             super.draw(canvas)
             // Пока градиент переезжает на следующую позицию (после отправки сообщения),
             // кадры обновляет MotionBackgroundDrawable, но перерисовать сам вид должен он же:

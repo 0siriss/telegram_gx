@@ -1921,10 +1921,10 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
         private val contactButtons = LinearLayout(context)
         private val swipeIcon = ImageView(context)
         private var swipeAnimator: android.animation.ValueAnimator? = null
-        private val inBubble = MaxBubbles.Bubble(false, false)
-        private val outBubble = MaxBubbles.Bubble(true, false)
-        private val inMediaBubble = MaxBubbles.Bubble(false, true)
-        private val outMediaBubble = MaxBubbles.Bubble(true, true)
+        private val inBubble = MaxBubbles.Bubble(false, false, bubble, listView)
+        private val outBubble = MaxBubbles.Bubble(true, false, bubble, listView)
+        private val inMediaBubble = MaxBubbles.Bubble(false, true, bubble, listView)
+        private val outMediaBubble = MaxBubbles.Bubble(true, true, bubble, listView)
 
         init {
             bubble.orientation = LinearLayout.VERTICAL

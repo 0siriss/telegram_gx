@@ -5,6 +5,7 @@ import android.view.View
 import android.view.ViewGroup
 import org.telegram.messenger.AndroidUtilities
 import org.telegram.ui.ActionBar.ActionBar
+import org.telegram.ui.ActionBar.Theme
 import org.telegram.ui.Components.blur3.BlurredBackgroundDrawableViewFactory
 import org.telegram.ui.Components.blur3.drawable.BlurredBackgroundDrawable
 import org.telegram.ui.Components.blur3.drawable.color.impl.BlurredBackgroundProviderImpl
@@ -68,6 +69,12 @@ object MaxGlass {
      */
     fun attach(root: ViewGroup, wallpaper: Drawable?) {
         positionWatcher?.shutdown()
+        wallpaperSource.setSource(BlurredBackgroundSourceColor().apply {
+            setColor(Theme.getColor(Theme.key_actionBarDefault))
+        })
+        lastWallpaper = null
+        lastWidth = 0
+        lastHeight = 0
         val watcher = ViewPositionWatcher(root)
         positionWatcher = watcher
         chatFactory.setSourceRootView(watcher, root)
@@ -77,13 +84,12 @@ object MaxGlass {
     fun updateWallpaper(wallpaper: Drawable?, width: Int, height: Int) {
         if (wallpaper == null || width <= 0 || height <= 0) return
         if (wallpaper === lastWallpaper && width == lastWidth && height == lastHeight) return
+        val source = wallpaperProvider.updateSourceFromBackgroundViewDrawable(wallpaper)
+        if (source is BlurredBackgroundSourceBitmap && source.bitmap == null) return
+        if (source is BlurredBackgroundSourceBitmap) source.setParentSize(width, height, 0)
         lastWallpaper = wallpaper
         lastWidth = width
         lastHeight = height
-        val source = wallpaperProvider.updateSourceFromBackgroundViewDrawable(wallpaper)
-        if (source is BlurredBackgroundSourceBitmap) {
-            source.setParentSize(width, height, 0)
-        }
         wallpaperSource.setSource(source)
         headerActionBar?.get()?.invalidate()
     }
