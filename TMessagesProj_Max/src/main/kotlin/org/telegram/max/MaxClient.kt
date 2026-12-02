@@ -17,6 +17,8 @@ import ru.kolibri.Kolibri
 import ru.kolibri.Session
 import ru.kolibri.SessionState
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 
 /**
  * Сессия MAX поверх ядра kolibri. Живёт отдельно от MTProto: свой сокет, свой токен,
@@ -1820,13 +1822,9 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
                 val info = answer.optJSONArray("info")?.optJSONObject(0)
                     ?: throw IllegalStateException("сервер не выдал адрес загрузки")
                 val url = info.optString("url", "")
-                val audioId = info.optLong("videoId", 0L)
                 val token = info.optString("token", "")
                 if (url.isEmpty() || token.isEmpty()) throw IllegalStateException("сервер не выдал адрес загрузки")
-                val live = session ?: throw IllegalStateException("нет соединения с MAX")
-                val result = live.blocking.uploadFile(url, data, (System.currentTimeMillis() and 0x7FFFFFFF).toString())
-                if (result.status != 200) throw IllegalStateException("голосовое не загрузилось: ${result.status}")
-                val body = String(result.body, Charsets.UTF_8)
+                val body = uploadVoice(url, data)
                 if (body.contains("error_msg") || body.contains("error_code")) {
                     throw IllegalStateException("сервер отклонил голосовое: ${body.take(200)}")
                 }
@@ -1842,14 +1840,37 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
                     .put("cid", -System.currentTimeMillis())
                     .put("attaches", JSONArray().put(attach))
                 
-                // Добавляем логирование для отладки
-                MaxLog.i("Отправка голосового сообщения: chatId=$chatId, token=$token, duration=$durationMs")
-                
                 onResult(send(chatId, message), null)
             } catch (e: Throwable) {
                 MaxLog.e("sendVoice failed: ${e.message}", e)
                 onResult(null, e)
             }
+        }
+    }
+
+    /** CDN голосовых требует octet-stream; uploadFile ядра задаёт другой Content-Type. */
+    private fun uploadVoice(url: String, data: ByteArray): String {
+        val target = URL(url)
+        require(target.protocol == "https") { "небезопасный адрес загрузки голосового" }
+        require(data.isNotEmpty()) { "пустое голосовое" }
+        val connection = target.openConnection() as HttpURLConnection
+        try {
+            connection.instanceFollowRedirects = false
+            connection.requestMethod = "POST"
+            connection.connectTimeout = 30_000
+            connection.readTimeout = 300_000
+            connection.doOutput = true
+            connection.setRequestProperty("Content-Type", "application/octet-stream")
+            connection.setRequestProperty("Content-Disposition", "attachment; filename=${(System.currentTimeMillis() and 0x7FFFFFFF)}")
+            connection.setRequestProperty("Content-Range", "bytes 0-${data.size - 1}/${data.size}")
+            connection.setRequestProperty("Connection", "close")
+            connection.setFixedLengthStreamingMode(data.size)
+            connection.outputStream.use { it.write(data) }
+            val status = connection.responseCode
+            if (status != 200) throw IllegalStateException("голосовое не загрузилось: $status")
+            return connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+        } finally {
+            connection.disconnect()
         }
     }
 
