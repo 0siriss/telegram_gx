@@ -816,10 +816,10 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
     }
 
     /** Фото профиля человека (опкод 39 `{contactId, from, count}` → `urls`, `total`), как у Komet. */
-    fun contactPhotos(id: Long, onResult: (List<String>, Throwable?) -> Unit) {
+    fun contactPhotos(id: Long, from: Int = 0, onResult: (List<String>, Throwable?) -> Unit) {
         io {
             try {
-                val payload = JSONObject().put("contactId", id).put("from", 0).put("count", 25)
+                val payload = JSONObject().put("contactId", id).put("from", from).put("count", 25)
                 val answer = JSONObject(request(OP_CONTACT_PHOTOS, payload))
                 val urls = ArrayList<String>()
                 answer.optJSONArray("urls")?.let { arr -> for (i in 0 until arr.length()) arr.optString(i, "").takeIf { it.isNotEmpty() }?.let { urls.add(it) } }
@@ -835,20 +835,20 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
      * Фото и видео чата (опкод 51), как SharedContent.fetchMedia у Komet: от сообщения
      * [anchorId] назад на [count] штук. Возвращает сообщения, новые сверху.
      */
-    fun chatMedia(chatId: Long, anchorId: Long, count: Int, onResult: (List<MaxMessage>, Throwable?) -> Unit) {
+    fun chatMedia(chatId: Long, anchorId: Long, count: Int, types: List<String> = listOf("PHOTO", "VIDEO"), onResult: (List<MaxMessage>, Throwable?) -> Unit) {
         io {
             try {
                 val payload = JSONObject()
                     .put("chatId", chatId)
                     .put("messageId", anchorId)
-                    .put("attachTypes", JSONArray(listOf("PHOTO", "VIDEO")))
+                    .put("attachTypes", JSONArray(types))
                     .put("forward", 0)
                     .put("backward", count)
                 val answer = JSONObject(request(OP_CHAT_MEDIA, payload))
                 val out = ArrayList<MaxMessage>()
                 answer.optJSONArray("messages")?.let { arr ->
                     for (i in 0 until arr.length()) MaxMessage.parse(arr.optJSONObject(i))?.let { m ->
-                        if (m.attaches.any { it.isPhoto || it.isVideo }) out.add(m)
+                        if (m.attaches.any { it.type in types }) out.add(m)
                     }
                 }
                 out.sortByDescending { it.time }

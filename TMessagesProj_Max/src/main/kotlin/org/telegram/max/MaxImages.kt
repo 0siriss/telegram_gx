@@ -41,13 +41,14 @@ object MaxImages {
         return java.io.File(dir, digest.joinToString("") { "%02x".format(it) })
     }
 
-    private fun fetchBytes(url: String): ByteArray {
+    private val fetchLocks = Array(32) { Any() }
+    private fun fetchBytes(url: String): ByteArray = synchronized(fetchLocks[(url.hashCode() and Int.MAX_VALUE) % fetchLocks.size]) {
         val file = diskFile(url)
         if (file != null && file.length() > 0) {
             try {
                 val bytes = file.readBytes()
                 file.setLastModified(System.currentTimeMillis())
-                return bytes
+                return@synchronized bytes
             } catch (ignored: Throwable) {
             }
         }
@@ -68,7 +69,7 @@ object MaxImages {
             } catch (ignored: Throwable) {
             }
         }
-        return bytes
+        bytes
     }
 
     @Volatile
@@ -93,7 +94,12 @@ object MaxImages {
         synchronized(cache) { cache.evictAll() }
         diskDir?.listFiles()?.forEach { it.delete() }
     }
-    private val failed = HashSet<String>()
+    private val failed = HashMap<String, Long>()
+    private fun recentlyFailed(url: String): Boolean = synchronized(failed) {
+        val until = failed[url] ?: return@synchronized false
+        if (System.currentTimeMillis() < until) true else { failed.remove(url); false }
+    }
+    private fun markFailed(url: String) { synchronized(failed) { failed[url] = System.currentTimeMillis() + 15_000 } }
     private val pool = Executors.newFixedThreadPool(3)
 
     /**
@@ -111,12 +117,12 @@ object MaxImages {
             return
         }
         view.setImageDrawable(placeholder)
-        if (url == null || synchronized(failed) { failed.contains(url) }) return
+        if (url == null || recentlyFailed(url)) return
         val sizePx = AndroidUtilities.dp(sizeDp.toFloat())
         pool.execute {
             val bitmap = download(url, sizePx)
             if (bitmap == null) {
-                synchronized(failed) { failed.add(url) }
+                markFailed(url)
                 return@execute
             }
             synchronized(cache) { cache.put(url, bitmap) }
@@ -139,11 +145,11 @@ object MaxImages {
             return
         }
         view.setImageDrawable(android.graphics.drawable.ColorDrawable(placeholder))
-        if (url == null || key == null || synchronized(failed) { failed.contains(url) }) return
+        if (url == null || key == null || recentlyFailed(url)) return
         pool.execute {
             val bitmap = download(url, maxPx)
             if (bitmap == null) {
-                synchronized(failed) { failed.add(url) }
+                markFailed(url)
                 return@execute
             }
             synchronized(cache) { cache.put(key, bitmap) }
@@ -168,8 +174,12 @@ object MaxImages {
 
     /** Картинка целиком для просмотра на весь экран; колбэк на главном потоке. */
     fun loadFull(url: String, maxPx: Int, onDone: (Bitmap?) -> Unit) {
+        val key = "$url#$maxPx"
+        val cached = synchronized(cache) { cache.get(key) }
+        if (cached != null) { onDone(cached); return }
         pool.execute {
             val bitmap = download(url, maxPx)
+            if (bitmap != null) synchronized(cache) { cache.put(key, bitmap) }
             AndroidUtilities.runOnUIThread { onDone(bitmap) }
         }
     }

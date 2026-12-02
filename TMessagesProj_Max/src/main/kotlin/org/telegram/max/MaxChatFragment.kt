@@ -98,6 +98,8 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
     /** На что отвечаем (или что правим) — показывается плашкой над полем ввода. */
     private var replyTo: MaxMessage? = null
     private var editing: MaxMessage? = null
+    private val draftAccount = MaxStore.accountId
+    private var draftBeforeEdit = ""
 
     /** Пустое поле — на кнопке микрофон: её держат для записи, отпускают для отправки. */
     private var voiceMode = false
@@ -765,11 +767,14 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
         input.minHeight = AndroidUtilities.dp(46f)
         input.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 17f)
         input.setPadding(AndroidUtilities.dp(10f), AndroidUtilities.dp(11f), AndroidUtilities.dp(12f), AndroidUtilities.dp(11f))
+        input.setText(MaxDrafts.get(draftAccount, chatId))
+        input.setSelection(input.length())
         input.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) {
                 updateSendButton()
+                if (editing == null) MaxDrafts.set(draftAccount, chatId, s?.toString().orEmpty())
                 if (!s.isNullOrBlank() && editing == null) MaxClient.sendTyping(chatId)
             }
         })
@@ -964,6 +969,7 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
     }
 
     private fun startReply(message: MaxMessage) {
+        if (editing != null) clearReply()
         editing = null
         replyTo = message
         replyTitle.text = "Ответ " + (MaxContacts.get(message.senderId)?.name ?: "")
@@ -975,6 +981,7 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
 
     private fun startEdit(message: MaxMessage) {
         replyTo = null
+        if (editing == null) draftBeforeEdit = input.text.toString()
         editing = message
         replyTitle.text = "Редактирование"
         replyText.text = message.text
@@ -990,7 +997,7 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
         replyTo = null
         editing = null
         replyBar.visibility = View.GONE
-        if (wasEditing) input.setText("")
+        if (wasEditing) input.setText(draftBeforeEdit)
     }
 
     // ---- жизненный цикл ----
@@ -1028,6 +1035,7 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
     }
 
     override fun onPause() {
+        if (::input.isInitialized && editing == null) MaxDrafts.set(draftAccount, chatId, input.text.toString())
         super.onPause()
         if (MaxClient.openChatId == chatId) MaxClient.openChatId = null
     }
@@ -1183,7 +1191,6 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
         val edit = editing
         if (edit != null) {
             clearReply()
-            input.setText("")
             val index = messages.indexOfFirst { it === edit }
             if (index >= 0) messages[index] = edit.withText(text)
             rebuild(scrollToEnd = false)

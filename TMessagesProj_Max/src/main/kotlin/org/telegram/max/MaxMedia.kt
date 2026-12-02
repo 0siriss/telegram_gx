@@ -28,8 +28,13 @@ object MaxMedia {
      * Несколько фото на весь экран (аватарки профиля): листаются свайпом влево-вправо,
      * сверху «N из M». Касание закрывает, «Сохранить» кладёт текущее в Галерею.
      */
-    fun showPhotos(activity: Activity, urls: List<String>, start: Int) {
+    fun showPhotos(activity: Activity, urls: List<String>, start: Int, historyOffset: Int = 0,
+                   loadMore: ((Int, (List<String>, Throwable?) -> Unit) -> Unit)? = null) {
         if (urls.isEmpty()) return
+        val pages = urls.distinct().toMutableList()
+        var offset = historyOffset
+        var loading = false
+        var ended = loadMore == null || historyOffset < 25
         val dialog = Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
         val root = FrameLayout(activity)
         root.setBackgroundColor(Color.BLACK)
@@ -47,16 +52,16 @@ object MaxMedia {
         counter.typeface = AndroidUtilities.bold()
         root.addView(counter, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT.toFloat(), Gravity.TOP or Gravity.CENTER_HORIZONTAL, 0f, 32f, 0f, 0f))
 
-        var index = start.coerceIn(0, urls.size - 1)
+        var index = start.coerceIn(0, pages.size - 1)
         val size = maxOf(AndroidUtilities.displaySize.x, AndroidUtilities.displaySize.y).coerceAtLeast(1080)
         fun load() {
-            val url = urls[index]
-            counter.visibility = if (urls.size > 1) android.view.View.VISIBLE else android.view.View.GONE
-            counter.text = "${index + 1} из ${urls.size}"
+            val url = pages[index]
+            counter.visibility = if (pages.size > 1) android.view.View.VISIBLE else android.view.View.GONE
+            counter.text = "${index + 1} из ${pages.size}"
             progress.visibility = android.view.View.VISIBLE
             image.setImageDrawable(null)
             MaxImages.loadFull(url, size) { bitmap ->
-                if (urls[index] != url) return@loadFull
+                if (!dialog.isShowing || pages[index] != url) return@loadFull
                 progress.visibility = android.view.View.GONE
                 if (bitmap != null) image.setImageBitmap(bitmap)
                 else Toast.makeText(activity, "Фото не загрузилось", Toast.LENGTH_SHORT).show()
@@ -68,7 +73,7 @@ object MaxMedia {
         save.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 16f)
         save.setTextColor(Color.WHITE)
         save.setPadding(AndroidUtilities.dp(16f), AndroidUtilities.dp(12f), AndroidUtilities.dp(16f), AndroidUtilities.dp(12f))
-        save.setOnClickListener { download(activity, urls[index], "max_" + System.currentTimeMillis() + ".jpg", Environment.DIRECTORY_PICTURES) }
+        save.setOnClickListener { download(activity, pages[index], "max_" + System.currentTimeMillis() + ".jpg", Environment.DIRECTORY_PICTURES) }
         root.addView(save, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT.toFloat(), Gravity.BOTTOM or Gravity.END, 0f, 0f, 8f, 24f))
 
         val gestures = android.view.GestureDetector(activity, object : android.view.GestureDetector.SimpleOnGestureListener() {
@@ -86,9 +91,22 @@ object MaxMedia {
                 }
                 if (Math.abs(dx) < AndroidUtilities.dp(40f)) return false
                 val next = if (dx < 0) index + 1 else index - 1
-                if (next in urls.indices) {
+                if (next in pages.indices) {
                     index = next
                     load()
+                }
+                if (dx < 0 && index >= pages.size - 2 && !ended && !loading && loadMore != null) {
+                    loading = true
+                    loadMore(offset) { more, error -> AndroidUtilities.runOnUIThread {
+                        loading = false
+                        if (!dialog.isShowing) return@runOnUIThread
+                        if (error == null) {
+                            offset += more.size
+                            ended = more.size < 25
+                            more.filter { it.isNotBlank() && !pages.contains(it) }.forEach { pages.add(it) }
+                            counter.text = "${index + 1} из ${pages.size}"
+                        } else Toast.makeText(activity, "Не удалось загрузить фото", Toast.LENGTH_SHORT).show()
+                    } }
                 }
                 return true
             }

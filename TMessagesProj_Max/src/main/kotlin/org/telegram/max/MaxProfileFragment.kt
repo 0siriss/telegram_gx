@@ -42,7 +42,19 @@ class MaxProfileFragment(private val chatId: Long, private val userId: Long) :
     private var photos: List<String> = emptyList()
 
     /** Последние фото и видео переписки (опкод 51). */
-    private var media: List<MaxMessage> = emptyList()
+    private enum class Content(val label: String, val types: List<String>) {
+        MEDIA("Медиа", listOf("PHOTO", "VIDEO")), FILES("Файлы", listOf("FILE")),
+        VOICE("Голосовые", listOf("AUDIO")), LINKS("Ссылки", listOf("SHARE"))
+    }
+    private class ContentPage {
+        val messages = ArrayList<MaxMessage>()
+        var started = false
+        var loading = false
+        var end = false
+        var error = false
+    }
+    private val content = Content.values().associateWith { ContentPage() }
+    private var selectedContent = Content.MEDIA
     private lateinit var listView: RecyclerListView
 
     private val chat: MaxChat?
@@ -78,6 +90,7 @@ class MaxProfileFragment(private val chatId: Long, private val userId: Long) :
         listView.setOnItemClickListener(RecyclerListView.OnItemClickListener { _, position ->
             when (val row = rows.getOrNull(position)) {
                 is Row.Info -> row.onClick?.invoke()
+                is Row.Action -> row.onClick()
                 is Row.Member -> if (row.contact.id != MaxStore.accountId) {
                     presentFragment(MaxProfileFragment(0L, row.contact.id))
                 }
@@ -121,16 +134,30 @@ class MaxProfileFragment(private val chatId: Long, private val userId: Long) :
                 }
             }
         }
+        loadContent(selectedContent)
+    }
+
+    private fun loadContent(section: Content) {
+        val page = content.getValue(section)
+        if (page.loading || page.end) return
         val mediaChat = if (userId != 0L) MaxClient.chatForContact(userId) else chat
-        val anchor = mediaChat?.lastMessage?.id ?: 0L
-        if (mediaChat != null && anchor != 0L) {
-            MaxClient.chatMedia(mediaChat.id, anchor, 30) { list, _ ->
-                AndroidUtilities.runOnUIThread {
-                    if (list.isNotEmpty()) {
-                        media = list
-                        rebuild()
-                    }
+        val anchor = if (page.started) page.messages.lastOrNull()?.id ?: 0L else mediaChat?.lastMessage?.id ?: 0L
+        if (mediaChat == null || anchor == 0L) { page.end = true; rebuild(); return }
+        page.loading = true
+        page.error = false
+        rebuild()
+        MaxClient.chatMedia(mediaChat.id, anchor, MEDIA_LIMIT, section.types) { messages, error ->
+            AndroidUtilities.runOnUIThread {
+                page.loading = false
+                page.error = error != null
+                if (error == null) {
+                    page.started = true
+                    val ids = page.messages.mapTo(HashSet()) { it.id }
+                    val fresh = messages.filter { ids.add(it.id) }
+                    page.messages.addAll(fresh)
+                    page.end = fresh.isEmpty()
                 }
+                rebuild()
             }
         }
     }
@@ -138,16 +165,19 @@ class MaxProfileFragment(private val chatId: Long, private val userId: Long) :
     /** Аватарка на весь экран; у человека листаются все его фото профиля. */
     private fun openAvatar(current: String?) {
         val activity = parentActivity ?: return
-        val list = if (photos.isNotEmpty()) photos else listOfNotNull(current)
+        val list = (listOfNotNull(current) + photos).filter { it.isNotBlank() }.distinct()
         if (list.isEmpty()) return
-        MaxMedia.showPhotos(activity, list, 0)
+        if (userId == 0L) MaxMedia.showPhotos(activity, list, 0)
+        else MaxMedia.showPhotos(activity, list, 0, photos.size) { offset, done ->
+            MaxClient.contactPhotos(userId, offset) { urls, error -> done(urls, error) }
+        }
     }
 
     private fun openMedia(message: MaxMessage) {
         val activity = parentActivity ?: return
         val attach = message.attaches.firstOrNull { it.isPhoto || it.isVideo } ?: return
         if (attach.isPhoto) {
-            val urls = media.mapNotNull { m -> m.attaches.firstOrNull { it.isPhoto }?.url }
+            val urls = content.getValue(Content.MEDIA).messages.flatMap { m -> m.attaches.filter { it.isPhoto }.mapNotNull { it.url } }
             val start = urls.indexOf(attach.url).coerceAtLeast(0)
             MaxMedia.showPhotos(activity, urls, start)
         } else {
@@ -349,7 +379,7 @@ class MaxProfileFragment(private val chatId: Long, private val userId: Long) :
                 })
             }
             if (phone.isNotEmpty()) actions.add(HeaderAction(org.telegram.messenger.R.drawable.filled_profile_call_24, "Номер") { copy(phone, "Номер") })
-            rows.add(Row.Header(userId, name, photos.firstOrNull() ?: person?.avatarUrl, MaxText.presence(userId), actions))
+            rows.add(Row.Header(userId, name, person?.avatarUrl ?: photos.firstOrNull(), MaxText.presence(userId), actions))
             // Как в Telegram: телефон «Мобильный», ссылка, «О себе»; дальше сведения как в Komet.
             val raw = info
             if (phone.isNotEmpty()) rows.add(Row.Info(phone, "Мобильный") { copy(phone, "Номер") })
@@ -418,10 +448,48 @@ class MaxProfileFragment(private val chatId: Long, private val userId: Long) :
 
     /** Раздел «Медиа» как в Telegram: последние фото и видео сеткой по три. */
     private fun addMediaRows() {
-        if (media.isEmpty()) return
-        rows.add(Row.Section("Медиа"))
-        media.take(MEDIA_LIMIT).chunked(3).forEach { rows.add(Row.MediaRow(it)) }
+        rows.add(Row.Section("Общие материалы"))
+        Content.values().forEach { section ->
+            rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_search, (if (section == selectedContent) "✓ " else "") + section.label) {
+                selectedContent = section
+                if (!content.getValue(section).started) loadContent(section) else rebuild()
+            })
+        }
+        val page = content.getValue(selectedContent)
+        if (selectedContent == Content.MEDIA) page.messages.chunked(3).forEach { rows.add(Row.MediaRow(it)) }
+        else page.messages.forEach { message ->
+            message.attaches.filter { it.type in selectedContent.types }.forEach { attach ->
+                val title = when (selectedContent) {
+                    Content.FILES -> attach.name ?: "Файл"
+                    Content.VOICE -> "Голосовое · " + MaxMedia.durationText(attach.duration)
+                    Content.LINKS -> attach.raw.optString("url", "").ifEmpty { message.text.ifEmpty { "Ссылка" } }
+                    else -> "Медиа"
+                }
+                rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_search, title) { openShared(message, attach) })
+            }
+        }
+        when {
+            page.loading -> rows.add(Row.Section("Загрузка…"))
+            page.error -> rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_search, "Повторить загрузку") { loadContent(selectedContent) })
+            page.messages.isEmpty() -> rows.add(Row.Section("Пока ничего нет"))
+            !page.end -> rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_search, "Показать ещё") { loadContent(selectedContent) })
+        }
         rows.add(Row.Shadow)
+    }
+
+    private fun openShared(message: MaxMessage, attach: MaxAttach) {
+        val activity = parentActivity ?: return
+        val id = if (userId != 0L) MaxClient.chatForContact(userId).id else chatId
+        when {
+            attach.isFile -> MaxClient.fileUrl(id, message.id, attach.fileId) { url, error ->
+                AndroidUtilities.runOnUIThread {
+                    if (url != null) MaxMedia.download(activity, url, attach.name ?: "file")
+                    else toast("Файл недоступен: " + MaxLog.describe(error))
+                }
+            }
+            attach.isAudio -> attach.url?.let { url -> MaxAudio.toggle(message.id, url) { toast("Не удалось воспроизвести: " + MaxLog.describe(it)) } }
+            attach.type == "SHARE" -> attach.raw.optString("url", "").takeIf { it.startsWith("https://") || it.startsWith("http://") }?.let { MaxMedia.openExternal(activity, it) }
+        }
     }
 
     private class HeaderAction(val icon: Int, val title: String, val onClick: () -> Unit)
