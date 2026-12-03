@@ -187,6 +187,8 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
         fun onStoriesChanged() {}
         fun onPollChanged(chatId: Long, messageId: Long) {}
         fun onStateChanged() {}
+        /** Успешный вход новой сессии, включая переподключение. */
+        fun onSessionReady() {}
     }
 
     fun addListener(listener: Listener) {
@@ -726,6 +728,7 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
         loadFolders()
         // Новая сессия ничего не знает о подписке — повторяем для открытой переписки.
         subscribedChat?.let { id -> io { sendSubscribe(id, true) } }
+        forEachListener { it.onSessionReady() }
     }
 
     /** Переписка, на обновления которой подписаны (опкод 75). */
@@ -1717,7 +1720,7 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
      * загрузка частями через ядро, затем вложение `{videoType: 0, _type: VIDEO, token}`.
      * Сверено с Komet (requestVideoUploadUrl, uploadVideoFile, sendVideoMessage).
      */
-    fun sendVideo(chatId: Long, data: ByteArray, caption: String, onResult: (MaxMessage?, Throwable?) -> Unit) {
+    fun sendVideo(chatId: Long, data: ByteArray, caption: String, cid: Long = -System.currentTimeMillis(), onResult: (MaxMessage?, Throwable?) -> Unit) {
         io {
             try {
                 val answer = JSONObject(request(OP_VIDEO_UPLOAD, JSONObject().put("uploaderType", 0).put("type", 0).put("count", 1)))
@@ -1732,7 +1735,7 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
                     .put("isLive", false)
                     .put("detectShare", false)
                     .put("elements", JSONArray())
-                    .put("cid", -System.currentTimeMillis())
+                    .put("cid", cid)
                     .put("attaches", JSONArray().put(JSONObject().put("videoType", 0).put("_type", "VIDEO").put("token", token)))
                 if (caption.isNotEmpty()) message.put("text", caption)
                 onResult(send(chatId, message), null)
@@ -1747,7 +1750,7 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
      * Фото: адрес загрузки (опкод 80), загрузка через ядро, токен из ответа CDN, затем
      * сообщение с вложением PHOTO. Схема сверена с Komet (file_uploader.dart).
      */
-    fun sendPhoto(chatId: Long, data: ByteArray, caption: String, onResult: (MaxMessage?, Throwable?) -> Unit) {
+    fun sendPhoto(chatId: Long, data: ByteArray, caption: String, cid: Long = -System.currentTimeMillis(), onResult: (MaxMessage?, Throwable?) -> Unit) {
         io {
             try {
                 val urlAnswer = JSONObject(request(OP_PHOTO_UPLOAD, JSONObject().put("count", 1)))
@@ -1758,7 +1761,7 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
                 val token = photoToken(String(result.body, Charsets.UTF_8))
                     ?: throw IllegalStateException("сервер не вернул токен фото")
                 val message = JSONObject()
-                    .put("cid", -System.currentTimeMillis())
+                    .put("cid", cid)
                     .put("attaches", JSONArray().put(JSONObject().put("_type", "PHOTO").put("photoToken", token)))
                 if (caption.isNotEmpty()) message.put("text", caption)
                 onResult(send(chatId, message), null)
@@ -1785,7 +1788,7 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
     }
 
     /** Файл: адрес загрузки (опкод 87 → url, fileId, token), загрузка, сообщение FILE. */
-    fun sendFile(chatId: Long, data: ByteArray, name: String, onResult: (MaxMessage?, Throwable?) -> Unit) {
+    fun sendFile(chatId: Long, data: ByteArray, name: String, cid: Long = -System.currentTimeMillis(), onResult: (MaxMessage?, Throwable?) -> Unit) {
         io {
             try {
                 val answer = JSONObject(request(OP_FILE_UPLOAD, JSONObject().put("count", 1)))
@@ -1800,7 +1803,7 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
                 val attach = JSONObject().put("_type", "FILE")
                 if (token.isNotEmpty()) attach.put("token", token) else attach.put("fileId", fileId)
                 val message = JSONObject()
-                    .put("cid", System.currentTimeMillis())
+                    .put("cid", cid)
                     .put("attaches", JSONArray().put(attach))
                 onResult(send(chatId, message), null)
             } catch (e: Throwable) {

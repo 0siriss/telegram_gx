@@ -94,6 +94,9 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
 
     private var loading = false
     private var reachedStart = false
+    private var refreshingAfterReconnect = false
+    private var reconnectRefreshPending = false
+    private var destroyed = false
 
     /** На что отвечаем (или что правим) — показывается плашкой над полем ввода. */
     private var replyTo: MaxMessage? = null
@@ -1008,6 +1011,7 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
     }
 
     override fun onFragmentDestroy() {
+        destroyed = true
         MaxGlass.detach()
         MaxClient.removeListener(this)
         MaxClient.subscribeChat(chatId, false)
@@ -1143,6 +1147,38 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
 
     // ---- события клиента ----
 
+    override fun onSessionReady() {
+        AndroidUtilities.runOnUIThread {
+            if (destroyed || !::listView.isInitialized) return@runOnUIThread
+            refreshAfterReconnect()
+        }
+    }
+
+    private fun refreshAfterReconnect() {
+        if (refreshingAfterReconnect) {
+            reconnectRefreshPending = true
+            return
+        }
+        refreshingAfterReconnect = true
+        MaxClient.loadHistory(chatId, null, PAGE) { list, _ ->
+            AndroidUtilities.runOnUIThread {
+                refreshingAfterReconnect = false
+                if (destroyed) return@runOnUIThread
+                if (list != null) {
+                    val stick = isAtBottom()
+                    merge(list)
+                    if (list.size >= PAGE) reachedStart = false
+                    rebuild(scrollToEnd = stick)
+                    if (!isPaused()) markRead()
+                }
+                if (reconnectRefreshPending) {
+                    reconnectRefreshPending = false
+                    refreshAfterReconnect()
+                }
+            }
+        }
+    }
+
     override fun onNewMessage(chatId: Long, message: MaxMessage) {
         if (chatId != this.chatId) return
         AndroidUtilities.runOnUIThread {
@@ -1192,10 +1228,18 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
         if (edit != null) {
             clearReply()
             val index = messages.indexOfFirst { it === edit }
-            if (index >= 0) messages[index] = edit.withText(text)
+            val optimistic = edit.withText(text)
+            if (index >= 0) messages[index] = optimistic
             rebuild(scrollToEnd = false)
             MaxClient.editMessage(chatId, edit.id, text) { error ->
-                if (error != null) toast("Не удалось изменить: " + MaxLog.describe(error))
+                if (error != null) AndroidUtilities.runOnUIThread {
+                    val current = messages.indexOfFirst { it === optimistic }
+                    if (current >= 0) {
+                        messages[current] = edit
+                        rebuild(scrollToEnd = false)
+                    }
+                    toast("Не удалось изменить: " + MaxLog.describe(error))
+                }
             }
             return
         }
@@ -1216,6 +1260,8 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
     private fun replaceLocal(local: MaxMessage, sent: MaxMessage?, error: Throwable?) {
         AndroidUtilities.runOnUIThread {
             if (error != null || sent == null) {
+                // Подтверждение могло уже прийти пушем до ответа запроса.
+                if (messages.none { it === local }) return@runOnUIThread
                 local.pending = false
                 local.failed = true
                 adapter.notifyDataSetChanged()
@@ -1399,7 +1445,7 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
                             replaceLocal(local, null, e)
                             return@Thread
                         }
-                        MaxClient.sendPhoto(chatId, bytes, "") { sent, error -> replaceLocal(local, sent, error) }
+                        MaxClient.sendPhoto(chatId, bytes, "", local.cid) { sent, error -> replaceLocal(local, sent, error) }
                     }.start()
                 }
                 cameraOutputFile = null
@@ -1413,12 +1459,12 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
                     rebuild(scrollToEnd = true)
                     Thread {
                         val bytes = try {
-                            (parentActivity ?: return@Thread).contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: throw IllegalStateException("видео не открылось")
+                            readLimited(parentActivity ?: return@Thread, uri, MAX_VIDEO)
                         } catch (e: Throwable) {
                             replaceLocal(local, null, e)
                             return@Thread
                         }
-                        MaxClient.sendVideo(chatId, bytes, "") { sent, error -> replaceLocal(local, sent, error) }
+                        MaxClient.sendVideo(chatId, bytes, "", local.cid) { sent, error -> replaceLocal(local, sent, error) }
                     }.start()
                 }
                 cameraOutputFile = null
@@ -1449,7 +1495,7 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
                 replaceLocal(local, null, e)
                 return@Thread
             }
-            MaxClient.sendPhoto(chatId, bytes, "") { sent, error -> replaceLocal(local, sent, error) }
+            MaxClient.sendPhoto(chatId, bytes, "", local.cid) { sent, error -> replaceLocal(local, sent, error) }
         }.start()
     }
 
@@ -1473,12 +1519,12 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
         rebuild(scrollToEnd = true)
         Thread {
             val bytes = try {
-                context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: throw IllegalStateException("видео не открылось")
+                readLimited(context, uri, MAX_VIDEO)
             } catch (e: Throwable) {
                 replaceLocal(local, null, e)
                 return@Thread
             }
-            MaxClient.sendVideo(chatId, bytes, "") { sent, error -> replaceLocal(local, sent, error) }
+            MaxClient.sendVideo(chatId, bytes, "", local.cid) { sent, error -> replaceLocal(local, sent, error) }
         }.start()
     }
 
@@ -1522,13 +1568,30 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
         rebuild(scrollToEnd = true)
         Thread {
             val bytes = try {
-                context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: throw IllegalStateException("файл не открылся")
+                readLimited(context, uri, MAX_FILE)
             } catch (e: Throwable) {
                 replaceLocal(local, null, e)
                 return@Thread
             }
-            MaxClient.sendFile(chatId, bytes, name) { sent, error -> replaceLocal(local, sent, error) }
+            MaxClient.sendFile(chatId, bytes, name, local.cid) { sent, error -> replaceLocal(local, sent, error) }
         }.start()
+    }
+
+    private fun readLimited(context: Context, uri: Uri, limit: Long): ByteArray {
+        val stream = context.contentResolver.openInputStream(uri) ?: throw IllegalStateException("файл не открылся")
+        return stream.use { input ->
+            val output = ByteArrayOutputStream()
+            val buffer = ByteArray(64 * 1024)
+            var total = 0L
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                total += count
+                if (total > limit) throw IllegalStateException("файл слишком большой")
+                output.write(buffer, 0, count)
+            }
+            output.toByteArray()
+        }
     }
 
     // ---- вложения: открытие ----
@@ -1738,9 +1801,16 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
             .addIf(sent && chat.pinned?.id == message.id, org.telegram.messenger.R.drawable.msg_unpin, "Открепить") { confirmUnpin() }
             .addIf(sent && canEdit, org.telegram.messenger.R.drawable.msg_edit, "Изменить") { startEdit(message) }
             .addIf(message.failed && message.attachLabel == null, org.telegram.messenger.R.drawable.msg_retry, "Повторить") {
+                message.failed = false
+                message.pending = true
+                refreshMessage(message.id)
+                MaxClient.sendMessage(chatId, message, message.reply?.messageId) { sentMessage, error ->
+                    replaceLocal(message, sentMessage, error)
+                }
+            }
+            .addIf(message.failed, org.telegram.messenger.R.drawable.msg_delete, "Удалить", true) {
                 messages.remove(message)
-                input.setText(message.text)
-                onSend()
+                rebuild(scrollToEnd = false)
             }
             .addIf(sent, org.telegram.messenger.R.drawable.msg_delete, "Удалить", true) { confirmDelete(message) }
             .setGravity(if (message.isOutgoing) Gravity.RIGHT else Gravity.LEFT)
