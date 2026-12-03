@@ -97,6 +97,9 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
     private var refreshingAfterReconnect = false
     private var reconnectRefreshPending = false
     private var destroyed = false
+    private val stickerUrls = HashMap<Long, String>()
+    private val loadingStickers = HashSet<Long>()
+    private val attachmentRetries = HashMap<Long, () -> Unit>()
 
     /** На что отвечаем (или что правим) — показывается плашкой над полем ввода. */
     private var replyTo: MaxMessage? = null
@@ -181,7 +184,7 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
                     if (joined == null) toast("Не получилось: " + MaxLog.describe(e))
                     else {
                         joinBar?.visibility = View.GONE
-                        inputPanel.visibility = View.VISIBLE
+                        inputPanel.visibility = if (joined.isChannel && !joined.isAdmin(MaxStore.accountId)) View.GONE else View.VISIBLE
                     }
                 }
             }
@@ -392,8 +395,8 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
             joinBar = bar
             inputPanel.visibility = View.GONE
             bottomStack.addView(bar, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 46))
-        } else if (chat.isChannel && chat.ownerId != MaxStore.accountId) {
-            // В канал пишет только владелец: поле ввода не показываем, как в Telegram.
+        } else if (chat.isChannel && !chat.isAdmin(MaxStore.accountId)) {
+            // У подписчиков нет поля публикации; владелец и администраторы могут писать.
             inputPanel.visibility = View.GONE
         }
         emojiHolder = FrameLayout(context)
@@ -529,6 +532,7 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
     }
 
     private fun confirmUnpin() {
+        if (!chat.isDialog && !chat.isAdmin(MaxStore.accountId) && "ALL_CAN_PIN_MESSAGE" !in chat.options) return
         val context = parentActivity ?: return
         showDialog(
             AlertDialog.Builder(context)
@@ -546,6 +550,7 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
     }
 
     private fun pin(message: MaxMessage) {
+        if (!chat.isDialog && !chat.isAdmin(MaxStore.accountId) && "ALL_CAN_PIN_MESSAGE" !in chat.options) return
         MaxClient.pinMessage(chatId, message.id, true) { error ->
             if (error != null) toast("Не удалось закрепить: " + MaxLog.describe(error))
             else AndroidUtilities.runOnUIThread {
@@ -1036,6 +1041,7 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
         MaxNotifier.clear(chatId)
         markRead()
         updateHeader()
+        if (chat.isChannel) MaxClient.chatInfo(chatId) { _, _ -> }
     }
 
     override fun onPause() {
@@ -1209,7 +1215,13 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
     }
 
     override fun onChatsChanged() {
-        AndroidUtilities.runOnUIThread { updateHeader() }
+        AndroidUtilities.runOnUIThread {
+            if (destroyed) return@runOnUIThread
+            updateHeader()
+            if (::inputPanel.isInitialized && chat.isChannel && joinBar?.visibility != View.VISIBLE) {
+                inputPanel.visibility = if (chat.isAdmin(MaxStore.accountId)) View.VISIBLE else View.GONE
+            }
+        }
     }
 
     override fun onContactsChanged() {
@@ -1269,6 +1281,7 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
                 return@runOnUIThread
             }
             messages.remove(local)
+            attachmentRetries.remove(local.cid)
             merge(listOf(sent))
             rebuild(scrollToEnd = isAtBottom())
         }
@@ -1289,7 +1302,9 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
             .add(org.telegram.messenger.R.drawable.msg_photos, "Фото или видео") { pick(REQ_PHOTO) }
             .add(org.telegram.messenger.R.drawable.msg_video, "Видео") { pick(REQ_VIDEO) }
             .add(org.telegram.messenger.R.drawable.msg_photos, "Камера") { cameraPhoto() }
+            .add(org.telegram.messenger.R.drawable.msg_video, "Видео с камеры") { cameraVideo() }
             .add(org.telegram.messenger.R.drawable.msg_view_file, "Файл") { pick(REQ_FILE) }
+            .add(org.telegram.messenger.R.drawable.input_smile, "Стикеры MAX") { showStickers() }
             .add(org.telegram.messenger.R.drawable.filled_poll_add_24, "Опрос") { askPoll() }
             .add(org.telegram.messenger.R.drawable.msg_location, "Геопозиция") { sendMyLocation() }
             .add(org.telegram.messenger.R.drawable.msg_contact, "Контакт") { pickContactToSend() }
@@ -1488,6 +1503,7 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
         local.pending = true
         merge(listOf(local))
         rebuild(scrollToEnd = true)
+        val upload = {
         Thread {
             val bytes = try {
                 readPhoto(context, uri)
@@ -1497,6 +1513,10 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
             }
             MaxClient.sendPhoto(chatId, bytes, "", local.cid) { sent, error -> replaceLocal(local, sent, error) }
         }.start()
+        Unit
+        }
+        attachmentRetries[local.cid] = upload
+        upload()
     }
 
     private fun sendPickedVideo(uri: Uri) {
@@ -1517,6 +1537,7 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
         local.pending = true
         merge(listOf(local))
         rebuild(scrollToEnd = true)
+        val upload = {
         Thread {
             val bytes = try {
                 readLimited(context, uri, MAX_VIDEO)
@@ -1526,6 +1547,10 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
             }
             MaxClient.sendVideo(chatId, bytes, "", local.cid) { sent, error -> replaceLocal(local, sent, error) }
         }.start()
+        Unit
+        }
+        attachmentRetries[local.cid] = upload
+        upload()
     }
 
     /** Фото ужимаем до 2560 по большей стороне и JPEG 87 — как делают клиенты MAX. */
@@ -1566,6 +1591,7 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
         local.pending = true
         merge(listOf(local))
         rebuild(scrollToEnd = true)
+        val upload = {
         Thread {
             val bytes = try {
                 readLimited(context, uri, MAX_FILE)
@@ -1575,6 +1601,73 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
             }
             MaxClient.sendFile(chatId, bytes, name, local.cid) { sent, error -> replaceLocal(local, sent, error) }
         }.start()
+        Unit
+        }
+        attachmentRetries[local.cid] = upload
+        upload()
+    }
+
+    private fun cameraVideo() {
+        val activity = parentActivity ?: return
+        try {
+            val file = createCameraFile("mp4")
+            val uri = FileProvider.getUriForFile(activity, activity.packageName + ".provider", file)
+            val intent = Intent(MediaStore.ACTION_VIDEO_CAPTURE)
+            intent.putExtra(MediaStore.EXTRA_OUTPUT, uri)
+            intent.putExtra(MediaStore.EXTRA_SIZE_LIMIT, MAX_VIDEO)
+            intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            cameraOutputFile = file
+            cameraOutputUri = uri
+            startActivityForResult(intent, REQ_CAMERA_VIDEO)
+        } catch (e: Throwable) {
+            cameraOutputFile = null
+            cameraOutputUri = null
+            toast("Камера недоступна")
+        }
+    }
+
+    private fun showStickers() {
+        val context = parentActivity ?: return
+        toast("Загружаем стикеры…")
+        MaxClient.stickerPacks { packs, error -> AndroidUtilities.runOnUIThread {
+            if (destroyed || parentActivity == null) return@runOnUIThread
+            if (error != null) { toast("Не удалось загрузить стикеры: " + MaxLog.describe(error)); return@runOnUIThread }
+            if (packs.isEmpty()) { toast("Нет доступных наборов стикеров"); return@runOnUIThread }
+            showDialog(AlertDialog.Builder(context).setTitle("Стикеры MAX")
+                .setItems(packs.map { it.name.ifEmpty { "Стикеры" } }.toTypedArray()) { _, index -> showStickerPack(packs[index]) }
+                .setNegativeButton("Отмена", null).create())
+        } }
+    }
+
+    private fun showStickerPack(pack: MaxClient.StickerPack) {
+        val context = parentActivity ?: return
+        toast("Загружаем набор…")
+        MaxClient.stickers(pack.ids) { stickers, error -> AndroidUtilities.runOnUIThread {
+            if (destroyed || parentActivity == null) return@runOnUIThread
+            if (error != null) { toast("Не удалось загрузить набор: " + MaxLog.describe(error)); return@runOnUIThread }
+            if (stickers.isEmpty()) { toast("В наборе нет доступных стикеров"); return@runOnUIThread }
+            val container = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+            val scroll = android.widget.ScrollView(context)
+            scroll.addView(container)
+            val dialog = AlertDialog.Builder(context).setTitle(pack.name).setView(scroll).setNegativeButton("Закрыть", null).create()
+            stickers.chunked(4).forEach { group ->
+                val row = LinearLayout(context)
+                group.forEach { sticker ->
+                    val image = BackupImageView(context)
+                    MaxImages.bindImage(image, sticker.url, AndroidUtilities.dp(72f), 0)
+                    image.setOnClickListener {
+                        dialog.dismiss()
+                        val local = MaxMessage(0L, -System.currentTimeMillis(), MaxStore.accountId, "", System.currentTimeMillis(), "Стикер", false)
+                        local.pending = true
+                        merge(listOf(local)); rebuild(scrollToEnd = true)
+                        MaxClient.sendSticker(chatId, sticker.id, local.cid) { sent, e -> replaceLocal(local, sent, e) }
+                    }
+                    row.addView(image, LayoutHelper.createLinear(72, 72, 4f, 4f, 4f, 4f))
+                }
+                container.addView(row)
+            }
+            showDialog(dialog)
+        } }
     }
 
     private fun readLimited(context: Context, uri: Uri, limit: Long): ByteArray {
@@ -1792,12 +1885,12 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
         }
         options
             .addIf(sent, org.telegram.messenger.R.drawable.menu_reply, "Ответить") { startReply(message) }
-            .addIf(message.text.isNotEmpty(), org.telegram.messenger.R.drawable.msg_copy, "Копировать") {
+            .addIf(message.text.isNotEmpty() && "MESSAGE_COPY_NOT_ALLOWED" !in chat.options, org.telegram.messenger.R.drawable.msg_copy, "Копировать") {
                 AndroidUtilities.addToClipboard(message.text)
                 toast("Текст скопирован")
             }
-            .addIf(sent, org.telegram.messenger.R.drawable.msg_forward, "Переслать") { chooseForwardTarget(message) }
-            .addIf(sent && !chat.isSaved && chat.pinned?.id != message.id, org.telegram.messenger.R.drawable.msg_pin, "Закрепить") { pin(message) }
+            .addIf(sent && "DISABLE_FORWARD" !in chat.options, org.telegram.messenger.R.drawable.msg_forward, "Переслать") { chooseForwardTarget(message) }
+            .addIf(sent && !chat.isSaved && (chat.isDialog || chat.isAdmin(MaxStore.accountId) || "ALL_CAN_PIN_MESSAGE" in chat.options) && chat.pinned?.id != message.id, org.telegram.messenger.R.drawable.msg_pin, "Закрепить") { pin(message) }
             .addIf(sent && chat.pinned?.id == message.id, org.telegram.messenger.R.drawable.msg_unpin, "Открепить") { confirmUnpin() }
             .addIf(sent && canEdit, org.telegram.messenger.R.drawable.msg_edit, "Изменить") { startEdit(message) }
             .addIf(message.failed && message.attachLabel == null, org.telegram.messenger.R.drawable.msg_retry, "Повторить") {
@@ -1808,7 +1901,14 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
                     replaceLocal(message, sentMessage, error)
                 }
             }
+            .addIf(message.failed && attachmentRetries.containsKey(message.cid), org.telegram.messenger.R.drawable.msg_retry, "Повторить") {
+                message.failed = false
+                message.pending = true
+                rebuild(scrollToEnd = false)
+                attachmentRetries[message.cid]?.invoke()
+            }
             .addIf(message.failed, org.telegram.messenger.R.drawable.msg_delete, "Удалить", true) {
+                attachmentRetries.remove(message.cid)
                 messages.remove(message)
                 rebuild(scrollToEnd = false)
             }
@@ -2232,7 +2332,18 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
                     params.bottomMargin = if (mediaOnly) 0 else AndroidUtilities.dp(4f)
                     media.layoutParams = params
                     image.setRoundRadius(AndroidUtilities.dp(if (sticker) 0f else 12f))
-                    MaxImages.bindImage(image, attach.url, maxOf(w, h), if (sticker) 0 else Theme.getColor(Theme.key_chat_serviceBackground))
+                    val stickerId = if (attach.isSticker) attach.raw.optLong("stickerId", 0L) else 0L
+                    val imageUrl = attach.url ?: stickerUrls[stickerId]
+                    MaxImages.bindImage(image, imageUrl, maxOf(w, h), if (sticker) 0 else Theme.getColor(Theme.key_chat_serviceBackground))
+                    if (attach.isSticker && imageUrl == null && stickerId != 0L && loadingStickers.add(stickerId)) {
+                        MaxClient.stickers(listOf(stickerId)) { items, _ -> AndroidUtilities.runOnUIThread {
+                            loadingStickers.remove(stickerId)
+                            if (!destroyed && items.isNotEmpty()) {
+                                stickerUrls[stickerId] = items.first().url
+                                adapter.notifyDataSetChanged()
+                            }
+                        } }
+                    }
                     if (attach.isVideo) {
                         mediaBadge.visibility = VISIBLE
                         mediaBadge.text = "▶  " + MaxMedia.durationText(attach.duration)

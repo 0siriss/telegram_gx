@@ -22,13 +22,16 @@ object MaxNotifier {
 
     fun show(chatId: Long, message: MaxMessage) {
         try {
+            val privacy = MaxClient.privacySettings()
+            if (privacy?.optString("CHATS_PUSH_NOTIFICATION", "ON") == "OFF") return
             val context = ApplicationLoader.applicationContext ?: return
             val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             ensureChannel(manager)
             val chat = MaxClient.chatById(chatId)
             val title = chat?.title ?: "MAX"
             val author = MaxContacts.get(message.senderId)?.name
-            val text = if (chat != null && !chat.isDialog && author != null) "$author: ${message.displayText}" else message.displayText
+            val text = if (privacy?.optBoolean("PUSH_DETAILS", false) != true) "Новое сообщение"
+                else if (chat != null && !chat.isDialog && author != null) "$author: ${message.displayText}" else message.displayText
 
             // Нажатие открывает сразу эту переписку: LaunchActivity читает id чата из extra.
             val launch = Intent("org.telegram.max.OPEN_CHAT")

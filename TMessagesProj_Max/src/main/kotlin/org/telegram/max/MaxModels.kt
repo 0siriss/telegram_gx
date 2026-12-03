@@ -423,7 +423,12 @@ class MaxChat(
     val link: String? = null,
     /** Описание группы или канала. */
     val description: String? = null,
+    val adminIds: Set<Long> = emptySet(),
+    val options: Set<String> = emptySet(),
 ) {
+    fun isAdmin(userId: Long): Boolean = userId != 0L && (ownerId == userId || userId in adminIds)
+    fun canEditInfo(userId: Long): Boolean = userId != 0L && if (isChannel || "ONLY_OWNER_CAN_CHANGE_ICON_TITLE" in options) ownerId == userId else isAdmin(userId) || isGroup
+    fun canAddMembers(userId: Long): Boolean = userId != 0L && (isAdmin(userId) || (isGroup && "ONLY_ADMIN_CAN_ADD_MEMBER" !in options))
     val isGroup: Boolean
         get() = type == "CHAT" || type == "GROUP"
 
@@ -488,6 +493,8 @@ class MaxChat(
                 participantsCount = json.optInt("participantsCount", 0),
                 link = json.optString("link", "").ifEmpty { null },
                 description = json.optString("description", "").trim().ifEmpty { null },
+                adminIds = participantIds(json.opt("adminParticipants")).toSet(),
+                options = json.optJSONObject("options")?.let { opts -> opts.keys().asSequence().filter { opts.optBoolean(it, false) }.toSet() } ?: emptySet(),
             )
         }
 

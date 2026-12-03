@@ -324,6 +324,7 @@ class MaxDialogsFragment(
         val anchor = fab ?: return
         ItemOptions.makeOptions(this, anchor)
             .add(org.telegram.messenger.R.drawable.msg_groups_create, "Новая группа") { newGroup() }
+            .add(org.telegram.messenger.R.drawable.msg_groups_create, "Новый канал") { newChannel() }
             .add(org.telegram.messenger.R.drawable.msg_user_search, "Найти по номеру") { askPhone() }
             .add(org.telegram.messenger.R.drawable.msg_contacts, "Контакты") { selectTab(TAB_CONTACTS) }
             .show()
@@ -350,10 +351,23 @@ class MaxDialogsFragment(
         })
     }
 
-    private fun askGroupTitle(onTitle: (String) -> Unit) {
+    private fun newChannel() {
+        askGroupTitle(channel = true) { title ->
+            MaxClient.createChannel(title) { chat, error ->
+                AndroidUtilities.runOnUIThread {
+                    if (chat != null) presentFragment(MaxChatFragment(chat.id))
+                    else showDialog(AlertDialog.Builder(parentActivity ?: return@runOnUIThread)
+                        .setTitle("MAX").setMessage("Канал не создан: " + MaxLog.describe(error))
+                        .setPositiveButton("ОК", null).create())
+                }
+            }
+        }
+    }
+
+    private fun askGroupTitle(channel: Boolean = false, onTitle: (String) -> Unit) {
         val context = parentActivity ?: return
         val input = EditText(context)
-        input.hint = "Название группы"
+        input.hint = if (channel) "Название канала" else "Название группы"
         input.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 18f)
         input.setTextColor(Theme.getColor(Theme.key_dialogTextBlack))
         input.setHintTextColor(Theme.getColor(Theme.key_dialogTextHint))
@@ -362,7 +376,7 @@ class MaxDialogsFragment(
         wrap.addView(input)
         showDialog(
             AlertDialog.Builder(context)
-                .setTitle("Новая группа")
+                .setTitle(if (channel) "Новый канал" else "Новая группа")
                 .setView(wrap)
                 .setPositiveButton("Создать") { _, _ ->
                     val title = input.text.toString().trim()

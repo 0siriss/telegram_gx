@@ -98,9 +98,14 @@ class MaxContactPickerFragment(
         var items: List<MaxContact> = emptyList()
 
         fun update() {
-            items = MaxClient.contacts.filter {
-                it.id !in exclude && (query.isEmpty() || it.name.lowercase().contains(query) || it.phoneText.contains(query))
+            val candidates = LinkedHashMap<Long, MaxContact>()
+            MaxClient.contacts.forEach { candidates[it.id] = it }
+            MaxClient.chats.filter { it.isDialog && !it.isSaved }.forEach { chat ->
+                MaxContacts.get(chat.peerId)?.let { candidates.putIfAbsent(it.id, it) }
             }
+            items = candidates.values.filter {
+                it.id != MaxStore.accountId && it.id !in exclude && (query.isEmpty() || it.name.lowercase().contains(query) || it.phoneText.contains(query))
+            }.sortedBy { it.name.lowercase() }
             notifyDataSetChanged()
         }
 

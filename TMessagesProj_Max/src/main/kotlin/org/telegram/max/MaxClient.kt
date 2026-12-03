@@ -277,6 +277,7 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
     }
 
     private fun dropSessionLocked() {
+        securityTracks.clear()
         authorized = false
         pushJob?.cancel()
         pushJob = null
@@ -672,6 +673,8 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
     }
 
     fun logout() {
+        privacyConfig = null
+        securityTracks.clear()
         pendingRegisterToken = null
         pendingTrackId = null
         MaxStore.clear()
@@ -704,6 +707,7 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
         fingerprint()?.let { payload.put("chatCacheFingerprint", it) }
         val answer = JSONObject(rawRequest(OP_LOGIN, payload))
         authorized = true
+        privacyConfig = answer.optJSONObject("config")?.optJSONObject("user")?.let { JSONObject(it.toString()) }
         answer.optString("token", "").takeIf { it.isNotEmpty() }?.let { MaxStore.token = it }
         extractAccountId(answer)?.let { MaxStore.accountId = it }
         answer.optJSONObject("profile")?.let { profile ->
@@ -868,7 +872,10 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
         io {
             try {
                 val answer = JSONObject(request(OP_CHAT_INFO, JSONObject().put("chatIds", JSONArray(listOf(chatId)))))
-                onResult(answer.optJSONArray("chats")?.optJSONObject(0), null)
+                val raw = answer.optJSONArray("chats")?.optJSONObject(0)
+                // Просмотр чужого публичного канала не должен добавлять его в мои чаты.
+                if (chats.any { it.id == chatId }) applyChat(raw)
+                onResult(raw, null)
             } catch (e: Throwable) {
                 MaxLog.e("chatInfo failed", e)
                 onResult(null, e)
@@ -904,12 +911,14 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
     }
 
     /** Участники группы (опкод 59), как у Komet: тип MEMBER, постранично. */
-    fun loadMembers(chatId: Long, onResult: (List<MaxContact>?, Throwable?) -> Unit) {
+    data class MembersPage(val members: List<MaxContact>, val marker: Long)
+
+    fun loadMembers(chatId: Long, marker: Long, onResult: (MembersPage?, Throwable?) -> Unit) {
         io {
             try {
                 val payload = JSONObject()
                     .put("type", "MEMBER")
-                    .put("marker", 0)
+                    .put("marker", marker)
                     .put("chatId", chatId)
                     .put("count", 100)
                 val answer = JSONObject(request(OP_CHAT_MEMBERS, payload))
@@ -924,7 +933,7 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
                         out.add(contact)
                     }
                 }
-                onResult(out, null)
+                onResult(MembersPage(out, answer.optLong("marker", marker)), null)
             } catch (e: Throwable) {
                 MaxLog.e("loadMembers failed", e)
                 onResult(null, e)
@@ -986,6 +995,7 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
 
     /** Отметка прочитанным, как у Komet: опкод 50, READ_MESSAGE, mark — время сообщения. */
     fun markRead(chatId: Long, message: MaxMessage) {
+        if (privacyConfig?.optBoolean("SHOW_READ_MARK", true) == false) return
         if (message.id == 0L) return
         chatById(chatId)?.let {
             if (it.unread != 0) {
@@ -1298,6 +1308,132 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
     }
 
     class SessionInfo(val client: String, val location: String, val current: Boolean, val time: Long, val info: String)
+
+    @Volatile private var privacyConfig: JSONObject? = null
+
+    fun privacySettings(): JSONObject? = privacyConfig?.let { JSONObject(it.toString()) }
+
+    fun updatePrivacy(key: String, value: Any, onResult: (JSONObject?, Throwable?) -> Unit) {
+        io {
+            try {
+                val changes = JSONObject().put(key, value)
+                val answer = JSONObject(request(OP_CONFIG, JSONObject().put("settings", JSONObject().put("user", changes))))
+                val user = answer.optJSONObject("user") ?: throw IllegalStateException("Сервер не подтвердил настройки")
+                val merged = privacySettings() ?: JSONObject()
+                user.keys().forEach { merged.put(it, user.get(it)) }
+                privacyConfig = merged
+                onResult(JSONObject(merged.toString()), null)
+            } catch (_: Throwable) {
+                // Не включаем сырой ответ сервера в пользовательскую диагностику.
+                onResult(null, IllegalStateException("Не удалось сохранить настройки конфиденциальности"))
+            }
+        }
+    }
+
+    data class TwoFactorPanel(val trackId: String, val enabled: Boolean, val hint: String?, val email: String?)
+
+    private val securityTracks = java.util.concurrent.ConcurrentHashMap<String, Session>()
+
+    private fun securityRequest(track: String, opcode: Int, payload: JSONObject): String {
+        val live = securityTracks[track] ?: throw IllegalStateException("Откройте настройки пароля заново")
+        require(session === live && healthy(live)) { "Соединение изменилось. Откройте настройки пароля заново" }
+        // Не переподключаемся и не повторяем операции смены защиты автоматически.
+        val response = live.blocking.requestJson(opcode, payload.toString())
+        require(session === live && securityTracks[track] === live) { "Соединение изменилось" }
+        return response
+    }
+
+    /** Пароли/коды не передаются в note/MaxLog и не сохраняются на диск. */
+    fun twoFactorPanel(onResult: (TwoFactorPanel?, Throwable?) -> Unit) {
+        io {
+            try {
+                ensureOnline()
+                val live = session ?: throw IllegalStateException()
+                val track = JSONObject(live.blocking.requestJson(112, JSONObject().put("type", 0).toString())).optString("trackId", "")
+                require(track.isNotEmpty())
+                securityTracks.clear()
+                securityTracks[track] = live
+                val password = JSONObject(securityRequest(track, 104, JSONObject().put("trackId", track))).optJSONObject("password")
+                    ?: throw IllegalStateException()
+                onResult(TwoFactorPanel(track, password.optBoolean("enabled", false),
+                    password.optString("hint", "").ifEmpty { null }, password.optString("email", "").ifEmpty { null }), null)
+            } catch (_: Throwable) { onResult(null, IllegalStateException("Не удалось получить состояние облачного пароля")) }
+        }
+    }
+
+    fun checkTwoFactor(track: String, password: String, onResult: (Throwable?) -> Unit) {
+        io {
+            try {
+                validateSecurityResponse(securityRequest(track, 113, JSONObject().put("trackId", track).put("password", password)))
+                onResult(null)
+            } catch (_: Throwable) { onResult(IllegalStateException("Пароль не принят или соединение прервано")) }
+        }
+    }
+
+    private fun validateSecurityResponse(raw: String) {
+        // Komet допускает пустой payload при успешной проверке пароля/подсказки.
+        val value = raw.trim()
+        if (value.isEmpty() || value == "null") return
+        require(!JSONObject(value).has("error"))
+    }
+
+    fun prepareTwoFactor(track: String, password: String, hint: String?, onResult: (Throwable?) -> Unit) {
+        io {
+            try {
+                validateSecurityResponse(securityRequest(track, 107, JSONObject().put("trackId", track).put("password", password)))
+                if (hint != null) validateSecurityResponse(securityRequest(track, 108, JSONObject().put("trackId", track).put("hint", hint)))
+                onResult(null)
+            } catch (_: Throwable) { onResult(IllegalStateException("Пароль или подсказка не приняты. Проверьте соединение и начните заново")) }
+        }
+    }
+
+    fun verifyRecoveryEmail(track: String, email: String, onResult: (Int?, Throwable?) -> Unit) {
+        io {
+            try {
+                val answer = JSONObject(securityRequest(track, 109, JSONObject().put("trackId", track).put("email", email)))
+                require(!answer.has("error"))
+                onResult(answer.optInt("blockingDuration", 60), null)
+            } catch (_: Throwable) { onResult(null, IllegalStateException("Не удалось отправить код на почту")) }
+        }
+    }
+
+    fun checkRecoveryCode(track: String, code: String, onResult: (Throwable?) -> Unit) {
+        io {
+            try {
+                val answer = JSONObject(securityRequest(track, 110, JSONObject().put("trackId", track).put("verifyCode", code)))
+                require(!answer.has("error") && answer.optString("email", "").isNotEmpty())
+                onResult(null)
+            } catch (_: Throwable) { onResult(IllegalStateException("Код не принят или истёк")) }
+        }
+    }
+
+    fun saveTwoFactor(track: String, password: String?, hint: String?, changing: Boolean,
+                      withEmail: Boolean, remove: Boolean = false, emailOnly: Boolean = false, onResult: (Throwable?) -> Unit) {
+        io {
+            try {
+                val payload = MaxSecurityPayloads.commit(track, password, hint, changing, withEmail, remove, emailOnly)
+                if (!remove && !emailOnly) {
+                    require(!password.isNullOrEmpty())
+                    if (changing) {
+                        validateSecurityResponse(securityRequest(track, 107, JSONObject().put("trackId", track).put("password", password)))
+                    }
+                    if (hint != null) {
+                        if (changing) {
+                            validateSecurityResponse(securityRequest(track, 108, JSONObject().put("trackId", track).put("hint", hint)))
+                        }
+                    }
+                }
+                val raw = securityRequest(track, 111, payload)
+                validateSecurityResponse(raw)
+                if (raw.trim().startsWith("{")) {
+                    val answer = JSONObject(raw)
+                    answer.optJSONObject("profile")?.let { applyProfile(answer) }
+                }
+                securityTracks.remove(track)
+                onResult(null)
+            } catch (_: Throwable) { onResult(IllegalStateException("Сервер не подтвердил изменение облачного пароля. Проверьте состояние перед повтором")) }
+        }
+    }
 
     /** Активные сеансы: опкод 96 → `sessions [{client, location, current, time, info}]`. */
     fun sessions(onResult: (List<SessionInfo>?, Throwable?) -> Unit) {
@@ -1642,12 +1778,20 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
      * title, userIds}`; в ответе `chat`. Как у Komet (_createChat).
      */
     fun createGroup(title: String, userIds: List<Long>, onResult: (MaxChat?, Throwable?) -> Unit) {
+        createChat(title, userIds, false, onResult)
+    }
+
+    fun createChannel(title: String, onResult: (MaxChat?, Throwable?) -> Unit) {
+        createChat(title, emptyList(), true, onResult)
+    }
+
+    private fun createChat(title: String, userIds: List<Long>, channel: Boolean, onResult: (MaxChat?, Throwable?) -> Unit) {
         io {
             try {
                 val control = JSONObject()
                     .put("_type", "CONTROL")
                     .put("event", "new")
-                    .put("chatType", "CHAT")
+                    .put("chatType", if (channel) "CHANNEL" else "CHAT")
                     .put("title", title)
                     .put("userIds", JSONArray(userIds))
                 val payload = JSONObject()
@@ -1679,14 +1823,14 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
     }
 
     /** Добавить или удалить участников — опкод 77 `{chatId, userIds, showHistory, operation}`. */
-    fun updateMembers(chatId: Long, userIds: List<Long>, add: Boolean, onResult: (Throwable?) -> Unit) {
+    fun updateMembers(chatId: Long, userIds: List<Long>, add: Boolean, showHistory: Boolean = true, onResult: (Throwable?) -> Unit) {
         io {
             try {
                 val payload = JSONObject()
                     .put("chatId", chatId)
                     .put("userIds", JSONArray(userIds))
                     .put("operation", if (add) "add" else "remove")
-                if (add) payload.put("showHistory", true) else payload.put("cleanMsgPeriod", 0)
+                if (add) payload.put("showHistory", showHistory) else payload.put("cleanMsgPeriod", 0)
                 val answer = JSONObject(request(OP_CHAT_MEMBERS_UPDATE, payload))
                 if (!applyChat(answer.optJSONObject("chat"))) fetchChat(chatId)
                 onResult(null)
@@ -1714,6 +1858,115 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
     }
 
     // ---- медиа ----
+
+    /** Изменение флагов чата, формат Komet setChatOptions. */
+    fun setChatOption(chatId: Long, name: String, enabled: Boolean, onResult: (Throwable?) -> Unit) {
+        io {
+            try {
+                // Сохраняем остальные флаги, даже если сервер заменяет options целиком.
+                val info = JSONObject(request(OP_CHAT_INFO, JSONObject().put("chatIds", JSONArray(listOf(chatId)))))
+                    .optJSONArray("chats")?.optJSONObject(0) ?: throw IllegalStateException("не удалось получить настройки чата")
+                val options = info.optJSONObject("options")?.let { JSONObject(it.toString()) } ?: JSONObject()
+                options.put(name, enabled)
+                val answer = JSONObject(request(OP_CHAT_UPDATE, JSONObject().put("chatId", chatId)
+                    .put("options", options)))
+                if (!applyChat(answer.optJSONObject("chat"))) fetchChat(chatId)
+                onResult(null)
+            } catch (e: Throwable) { onResult(e) }
+        }
+    }
+
+    fun setChatPhoto(chatId: Long, data: ByteArray, onResult: (Throwable?) -> Unit) {
+        io {
+            try {
+                val address = JSONObject(request(OP_PHOTO_UPLOAD, JSONObject().put("count", 1)))
+                val url = address.optString("url", "")
+                require(url.isNotEmpty()) { "сервер не выдал адрес загрузки" }
+                val live = session ?: throw IllegalStateException("нет соединения с MAX")
+                val result = live.blocking.uploadPhoto(url, data, "avatar.jpg")
+                if (result.status != 200) throw IllegalStateException("фото не загрузилось: ${result.status}")
+                val token = photoToken(String(result.body, Charsets.UTF_8)) ?: throw IllegalStateException("сервер не вернул фото")
+                val answer = JSONObject(request(OP_CHAT_UPDATE, JSONObject().put("chatId", chatId).put("photoToken", token)))
+                if (!applyChat(answer.optJSONObject("chat"))) fetchChat(chatId)
+                onResult(null)
+            } catch (e: Throwable) { onResult(e) }
+        }
+    }
+
+    data class StickerPack(val name: String, val ids: List<Long>)
+    data class Sticker(val id: Long, val url: String)
+
+    fun stickerPacks(onResult: (List<StickerPack>, Throwable?) -> Unit) {
+        io {
+            try {
+                fun sections(type: String): JSONObject = JSONObject(request(27, JSONObject().put("type", type).put("sync", 0)))
+                val ids = LinkedHashSet<Long>()
+                fun addIds(array: JSONArray?) { if (array != null) for (i in 0 until array.length()) array.optLong(i).takeIf { it != 0L }?.let { ids.add(it) } }
+                val fav = sections("FAVORITE_STICKER").optJSONArray("sections")
+                if (fav != null) for (i in 0 until fav.length()) {
+                    val s = fav.optJSONObject(i) ?: continue
+                    if (s.optString("id") == "FAVORITE_STICKER_SETS") addIds(s.optJSONArray("stickerSets"))
+                }
+                val sections = sections("STICKER").optJSONArray("sections")
+                var marker = 0L
+                if (sections != null) for (i in 0 until sections.length()) {
+                    val s = sections.optJSONObject(i) ?: continue
+                    if (s.optString("id") == "NEW_STICKER_SETS") {
+                        addIds(s.optJSONArray("stickerSets")); marker = s.optLong("marker")
+                    }
+                }
+                var pages = 0
+                while (marker != 0L && pages++ < 50) {
+                    val page = JSONObject(request(26, JSONObject().put("sectionId", "NEW_STICKER_SETS").put("from", marker).put("count", 100)))
+                    val previous = marker
+                    addIds(page.optJSONArray("stickerSets")); marker = page.optLong("marker")
+                    if (marker == previous) break
+                }
+                val packs = ArrayList<StickerPack>()
+                ids.toList().chunked(100).forEach { batch ->
+                    val answer = JSONObject(request(28, JSONObject().put("type", "STICKER_SET").put("ids", JSONArray(batch))))
+                    val arr = answer.optJSONArray("stickerSets") ?: JSONArray()
+                    val byId = HashMap<Long, StickerPack>()
+                    for (i in 0 until arr.length()) {
+                        val pack = arr.optJSONObject(i) ?: continue
+                        val stickers = pack.optJSONArray("stickers") ?: JSONArray()
+                        val stickerIds = (0 until stickers.length()).map { stickers.optLong(it) }.filter { it != 0L }
+                        byId[pack.optLong("id")] = StickerPack(pack.optString("name", "Стикеры"), stickerIds)
+                    }
+                    batch.mapNotNullTo(packs) { byId[it] }
+                }
+                onResult(packs, null)
+            } catch (e: Throwable) { onResult(emptyList(), e) }
+        }
+    }
+
+    fun stickers(ids: List<Long>, onResult: (List<Sticker>, Throwable?) -> Unit) {
+        io {
+            try {
+                val found = HashMap<Long, Sticker>()
+                ids.chunked(100).forEach { batch ->
+                    val answer = JSONObject(request(28, JSONObject().put("type", "STICKER").put("ids", JSONArray(batch))))
+                    val arr = answer.optJSONArray("stickers") ?: JSONArray()
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        val id = item.optLong("id")
+                        val url = item.optString("url", "")
+                        if (id != 0L && url.isNotEmpty()) found[id] = Sticker(id, url)
+                    }
+                }
+                onResult(ids.mapNotNull { found[it] }, null)
+            } catch (e: Throwable) { onResult(emptyList(), e) }
+        }
+    }
+
+    fun sendSticker(chatId: Long, stickerId: Long, cid: Long, onResult: (MaxMessage?, Throwable?) -> Unit) {
+        io {
+            try {
+                val message = JSONObject().put("cid", cid).put("attaches", JSONArray().put(JSONObject().put("_type", "STICKER").put("stickerId", stickerId)))
+                onResult(send(chatId, message), null)
+            } catch (e: Throwable) { onResult(null, e) }
+        }
+    }
 
     /**
      * Видео: опкод 82 `{uploaderType: 0, type: 0, count: 1}` -> `info[0] {url, videoId, token}`,
@@ -1984,6 +2237,7 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
             val body = JSONObject(json)
             val chatId = body.optLong("chatId", 0L)
             when (opcode) {
+                159 -> applyProfile(body)
                 PUSH_MESSAGE -> MaxMessage.parse(body.optJSONObject("message"))?.let { onIncoming(chatId, it) }
                 PUSH_TYPING -> {
                     val userId = body.optLong("userId", 0L)

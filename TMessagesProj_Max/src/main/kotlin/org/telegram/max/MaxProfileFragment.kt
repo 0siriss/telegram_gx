@@ -31,6 +31,14 @@ class MaxProfileFragment(private val chatId: Long, private val userId: Long) :
     private val rows = ArrayList<Row>()
     private val adapter = Adapter()
     private var members: List<MaxContact> = emptyList()
+    private var memberMarker = 0L
+    private var membersEnd = false
+    private var membersLoading = false
+    private var membersError = false
+    private var membersGeneration = 0
+    private var destroyed = false
+    private var managementBusy = false
+    private var detailsGeneration = 0
 
     /** Сырой объект контакта из опкода 32: описание, ссылка, регистрация, страна. */
     private var info: org.json.JSONObject? = null
@@ -58,7 +66,7 @@ class MaxProfileFragment(private val chatId: Long, private val userId: Long) :
     private lateinit var listView: RecyclerListView
 
     private val chat: MaxChat?
-        get() = if (chatId != 0L || userId == 0L) MaxClient.chatById(chatId) else null
+        get() = if (chatId != 0L || userId == 0L) MaxClient.chatById(chatId) ?: MaxChat.parse(chatRaw) else null
 
     override fun createView(context: Context): View {
         actionBar.setBackButtonImage(org.telegram.messenger.R.drawable.ic_ab_back)
@@ -83,7 +91,7 @@ class MaxProfileFragment(private val chatId: Long, private val userId: Long) :
         listView.setOnItemLongClickListener(RecyclerListView.OnItemLongClickListener { _, position ->
             val row = rows.getOrNull(position) as? Row.Member ?: return@OnItemLongClickListener false
             val current = chat
-            if (current == null || !current.isGroup || row.contact.id == MaxStore.accountId) return@OnItemLongClickListener false
+            if (current == null || !current.isAdmin(MaxStore.accountId) || row.contact.id == MaxStore.accountId || row.contact.id == current.ownerId || row.contact.id in current.adminIds) return@OnItemLongClickListener false
             removeMember(row.contact)
             true
         })
@@ -110,6 +118,7 @@ class MaxProfileFragment(private val chatId: Long, private val userId: Long) :
         if (userId != 0L) {
             MaxClient.contactInfo(userId) { raw, _ ->
                 AndroidUtilities.runOnUIThread {
+                    if (destroyed) return@runOnUIThread
                     if (raw != null) {
                         info = raw
                         rebuild()
@@ -125,8 +134,10 @@ class MaxProfileFragment(private val chatId: Long, private val userId: Long) :
                 }
             }
         } else if (chatId != 0L) {
+            val generation = ++detailsGeneration
             MaxClient.chatInfo(chatId) { raw, _ ->
                 AndroidUtilities.runOnUIThread {
+                    if (destroyed || generation != detailsGeneration) return@runOnUIThread
                     if (raw != null) {
                         chatRaw = raw
                         rebuild()
@@ -199,15 +210,36 @@ class MaxProfileFragment(private val chatId: Long, private val userId: Long) :
         if (link.startsWith("http")) link else "https://max.ru/" + link.trimStart('@', '/')
 
     private fun reloadMembers() {
-        val current = chat
-        if (current != null && !current.isDialog) {
-            MaxClient.loadMembers(current.id) { list, _ ->
-                AndroidUtilities.runOnUIThread {
-                    if (list != null) {
-                        members = list
-                        rebuild()
-                    }
+        membersGeneration++
+        members = emptyList()
+        memberMarker = 0L
+        membersEnd = false
+        membersLoading = false
+        membersError = false
+        loadMoreMembers()
+    }
+
+    private fun loadMoreMembers() {
+        val current = chat ?: return
+        if (current.isDialog || membersLoading || membersEnd) return
+        membersLoading = true
+        membersError = false
+        val generation = membersGeneration
+        val marker = memberMarker
+        rebuild()
+        MaxClient.loadMembers(current.id, marker) { page, error ->
+            AndroidUtilities.runOnUIThread {
+                if (generation != membersGeneration) return@runOnUIThread
+                membersLoading = false
+                if (error != null || page == null) membersError = true
+                else {
+                    val known = members.map { it.id }.toHashSet()
+                    val added = page.members.filter { known.add(it.id) }
+                    members = members + added
+                    membersEnd = page.members.isEmpty() || added.isEmpty() || page.marker == marker
+                    memberMarker = page.marker
                 }
+                rebuild()
             }
         }
     }
@@ -215,25 +247,164 @@ class MaxProfileFragment(private val chatId: Long, private val userId: Long) :
     // ---- управление группой ----
 
     private fun addMembers() {
-        presentFragment(MaxContactPickerFragment("Добавить участников", members.map { it.id }.toSet()) { ids ->
-            MaxClient.updateMembers(chatId, ids, add = true) { error ->
-                AndroidUtilities.runOnUIThread {
-                    if (error != null) toast("Не удалось добавить: " + MaxLog.describe(error)) else reloadMembers()
+        if (chat?.canAddMembers(MaxStore.accountId) != true || managementBusy) return
+        presentFragment(MaxContactPickerFragment("Добавить участников", members.map { it.id }.toSet() + MaxStore.accountId) { ids ->
+            val context = parentActivity ?: return@MaxContactPickerFragment
+            fun submit(history: Boolean) {
+                if (managementBusy) return
+                managementBusy = true
+                MaxClient.updateMembers(chatId, ids, add = true, showHistory = history) { error ->
+                    AndroidUtilities.runOnUIThread {
+                        managementBusy = false
+                        if (destroyed) return@runOnUIThread
+                        if (error != null) toast("Не удалось добавить: " + MaxLog.describe(error)) else { reloadMembers(); loadDetails() }
+                    }
                 }
             }
+            showDialog(AlertDialog.Builder(context).setTitle("История переписки")
+                .setMessage("Показать предыдущие сообщения новым участникам?")
+                .setPositiveButton("Показать") { _, _ -> submit(true) }
+                .setNegativeButton("Не показывать") { _, _ -> submit(false) }.create())
         })
     }
 
+    private fun inviteLink(link: String) {
+        val context = parentActivity ?: return
+        val full = linkText(link)
+        showDialog(AlertDialog.Builder(context).setTitle("Пригласить по ссылке").setMessage(full)
+            .setPositiveButton("Копировать") { _, _ -> AndroidUtilities.addToClipboard(full); toast("Ссылка скопирована") }
+            .setNeutralButton("Поделиться") { _, _ ->
+                val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(android.content.Intent.EXTRA_TEXT, full)
+                }
+                try { context.startActivity(android.content.Intent.createChooser(intent, "Пригласить")) }
+                catch (_: Exception) { toast("Не удалось открыть отправку ссылки") }
+            }.setNegativeButton("Закрыть", null).create())
+    }
+
+    private fun pickChatPhoto() {
+        if (chat?.canEditInfo(MaxStore.accountId) != true || managementBusy) return
+        try {
+            startActivityForResult(android.content.Intent(android.content.Intent.ACTION_GET_CONTENT).apply {
+                type = "image/*"
+                addCategory(android.content.Intent.CATEGORY_OPENABLE)
+            }, 7201)
+        } catch (_: Exception) { toast("Нет приложения для выбора фото") }
+    }
+
+    override fun onActivityResultFragment(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
+        if (requestCode != 7201 || resultCode != android.app.Activity.RESULT_OK || managementBusy) return
+        val uri = data?.data ?: return
+        val context = parentActivity ?: return
+        if (chat?.canEditInfo(MaxStore.accountId) != true) return
+        managementBusy = true
+        Thread {
+            try {
+                val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
+                    val output = java.io.ByteArrayOutputStream()
+                    val buffer = ByteArray(16384)
+                    var total = 0
+                    while (true) {
+                        val count = stream.read(buffer)
+                        if (count < 0) break
+                        total += count
+                        require(total <= 8 * 1024 * 1024) { "Фото больше 8 МБ" }
+                        output.write(buffer, 0, count)
+                    }
+                    output.toByteArray()
+                } ?: throw IllegalStateException("Фото не открылось")
+                val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                require(bounds.outWidth > 0 && bounds.outHeight > 0) { "Не удалось прочитать фото" }
+                val options = android.graphics.BitmapFactory.Options()
+                options.inSampleSize = 1
+                while (maxOf(bounds.outWidth, bounds.outHeight) / options.inSampleSize > 2048) options.inSampleSize *= 2
+                val bitmap = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+                    ?: throw IllegalStateException("Не удалось обработать фото")
+                val matrix = android.graphics.Matrix()
+                val orientation = try {
+                    android.media.ExifInterface(java.io.ByteArrayInputStream(bytes)).getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, 1)
+                } catch (_: Exception) { 1 }
+                when (orientation) {
+                    2 -> matrix.setScale(-1f, 1f)
+                    3 -> matrix.setRotate(180f)
+                    4 -> matrix.setScale(1f, -1f)
+                    5 -> { matrix.setRotate(90f); matrix.postScale(-1f, 1f) }
+                    6 -> matrix.setRotate(90f)
+                    7 -> { matrix.setRotate(-90f); matrix.postScale(-1f, 1f) }
+                    8 -> matrix.setRotate(-90f)
+                }
+                val oriented = try {
+                    if (matrix.isIdentity) bitmap else android.graphics.Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+                } catch (e: Throwable) { bitmap.recycle(); throw e }
+                val encoded = try {
+                    java.io.ByteArrayOutputStream().use { output ->
+                        require(oriented.compress(android.graphics.Bitmap.CompressFormat.JPEG, 87, output)) { "Не удалось обработать фото" }
+                        output.toByteArray()
+                    }
+                } finally { if (oriented !== bitmap) oriented.recycle(); bitmap.recycle() }
+                MaxClient.setChatPhoto(chatId, encoded) { error -> AndroidUtilities.runOnUIThread {
+                    managementBusy = false
+                    if (!destroyed) {
+                        if (error != null) toast("Не удалось изменить фото: " + MaxLog.describe(error)) else loadDetails()
+                    }
+                } }
+            } catch (e: Throwable) { AndroidUtilities.runOnUIThread {
+                managementBusy = false
+                if (!destroyed) toast("Не удалось изменить фото: " + MaxLog.describe(e))
+            } }
+        }.start()
+    }
+
+    private fun chatSettings() {
+        val context = parentActivity ?: return
+        val current = chat ?: return
+        if (!current.isAdmin(MaxStore.accountId) || managementBusy) return
+        val flags = listOf(
+            "ONLY_ADMIN_CAN_ADD_MEMBER" to "Только администраторы добавляют участников",
+            "ONLY_OWNER_CAN_CHANGE_ICON_TITLE" to "Только владелец меняет название и фото",
+            "ALL_CAN_PIN_MESSAGE" to "Все участники могут закреплять сообщения",
+            "MEMBERS_CAN_SEE_PRIVATE_LINK" to "Участники видят ссылку приглашения",
+            "DISABLE_FORWARD" to "Запретить пересылку",
+            "MESSAGE_COPY_NOT_ALLOWED" to "Запретить копирование",
+            "SIGN_ADMIN" to "Подписывать публикации администраторов"
+        )
+        showDialog(AlertDialog.Builder(context).setTitle("Настройки чата")
+            .setItems(flags.map { (key, label) -> (if (key in current.options) "✓ " else "") + label }.toTypedArray()) { _, index ->
+                val (key, label) = flags[index]
+                val enabled = key !in current.options
+                showDialog(AlertDialog.Builder(context).setTitle(label).setMessage(if (enabled) "Включить эту настройку?" else "Выключить эту настройку?")
+                    .setPositiveButton("Изменить") { _, _ ->
+                        if (!managementBusy) {
+                            managementBusy = true
+                            MaxClient.setChatOption(chatId, key, enabled) { error -> AndroidUtilities.runOnUIThread {
+                                managementBusy = false
+                                if (!destroyed) {
+                                    if (error != null) toast("Не удалось сохранить: " + MaxLog.describe(error)) else loadDetails()
+                                }
+                            } }
+                        }
+                    }.setNegativeButton("Отмена", null).create())
+            }.setNegativeButton("Закрыть", null).create())
+    }
+
     private fun removeMember(contact: MaxContact) {
+        val current = chat ?: return
+        if (!current.isAdmin(MaxStore.accountId) || contact.id == current.ownerId || contact.id in current.adminIds || contact.id == MaxStore.accountId || managementBusy) return
         val context = parentActivity ?: return
         showDialog(
             AlertDialog.Builder(context)
                 .setTitle("Удалить из группы")
                 .setMessage("Удалить ${contact.name} из группы?")
                 .setPositiveButton("Удалить") { _, _ ->
+                    if (managementBusy || destroyed) return@setPositiveButton
+                    managementBusy = true
                     MaxClient.updateMembers(chatId, listOf(contact.id), add = false) { error ->
                         AndroidUtilities.runOnUIThread {
-                            if (error != null) toast("Не удалось удалить: " + MaxLog.describe(error)) else reloadMembers()
+                            managementBusy = false
+                            if (destroyed) return@runOnUIThread
+                            if (error != null) toast("Не удалось удалить: " + MaxLog.describe(error)) else { reloadMembers(); loadDetails() }
                         }
                     }
                 }
@@ -243,6 +414,7 @@ class MaxProfileFragment(private val chatId: Long, private val userId: Long) :
     }
 
     private fun rename() {
+        if (chat?.canEditInfo(MaxStore.accountId) != true || managementBusy) return
         val context = parentActivity ?: return
         val input = EditText(context)
         input.setText(chat?.title ?: "")
@@ -253,14 +425,18 @@ class MaxProfileFragment(private val chatId: Long, private val userId: Long) :
         wrap.addView(input)
         showDialog(
             AlertDialog.Builder(context)
-                .setTitle("Название группы")
+                .setTitle(if (chat?.isChannel == true) "Название канала" else "Название группы")
                 .setView(wrap)
                 .setPositiveButton("Сохранить") { _, _ ->
                     val title = input.text.toString().trim()
                     if (title.isEmpty()) return@setPositiveButton
+                    if (managementBusy || destroyed) return@setPositiveButton
+                    managementBusy = true
                     MaxClient.renameChat(chatId, title) { error ->
                         AndroidUtilities.runOnUIThread {
-                            if (error != null) toast("Не удалось переименовать: " + MaxLog.describe(error)) else rebuild()
+                            managementBusy = false
+                            if (destroyed) return@runOnUIThread
+                            if (error != null) toast("Не удалось переименовать: " + MaxLog.describe(error)) else loadDetails()
                         }
                     }
                 }
@@ -273,11 +449,15 @@ class MaxProfileFragment(private val chatId: Long, private val userId: Long) :
         val context = parentActivity ?: return
         showDialog(
             AlertDialog.Builder(context)
-                .setTitle("Покинуть группу")
-                .setMessage("Вы уверены, что хотите покинуть «${chat?.title ?: "группу"}»?")
+                .setTitle(if (chat?.isChannel == true) "Покинуть канал" else "Покинуть группу")
+                .setMessage("Вы уверены, что хотите покинуть «${chat?.title ?: "чат"}»?")
                 .setPositiveButton("Покинуть") { _, _ ->
+                    if (managementBusy || destroyed) return@setPositiveButton
+                    managementBusy = true
                     MaxClient.leaveChat(chatId) { error ->
                         AndroidUtilities.runOnUIThread {
+                            managementBusy = false
+                            if (destroyed) return@runOnUIThread
                             if (error != null) toast("Не удалось выйти: " + MaxLog.describe(error))
                             else {
                                 // Переписка покинутой группы закроется сама при возврате к ней.
@@ -337,6 +517,9 @@ class MaxProfileFragment(private val chatId: Long, private val userId: Long) :
     }
 
     override fun onFragmentDestroy() {
+        destroyed = true
+        detailsGeneration++
+        membersGeneration++
         MaxClient.removeListener(this)
         super.onFragmentDestroy()
     }
@@ -350,7 +533,7 @@ class MaxProfileFragment(private val chatId: Long, private val userId: Long) :
     }
 
     private fun rebuild() {
-        if (!::listView.isInitialized) return
+        if (destroyed || !::listView.isInitialized) return
         rows.clear()
         val context = parentActivity
         fun copy(value: String, what: String) {
@@ -412,34 +595,66 @@ class MaxProfileFragment(private val chatId: Long, private val userId: Long) :
         } else {
             val current = chat
             val title = current?.title ?: "Чат"
-            val subtitle = current?.let { if (members.isNotEmpty()) MaxText.members(members.size) else MaxText.chatSubtitle(it) } ?: ""
+            val subtitle = current?.let { if (it.participantsCount > 0) MaxText.members(it.participantsCount) else MaxText.chatSubtitle(it) } ?: ""
             val actions = ArrayList<HeaderAction>()
             if (current != null && current.isGroup) {
-                actions.add(HeaderAction(org.telegram.messenger.R.drawable.filled_profile_member_24, "Добавить") { addMembers() })
-                actions.add(HeaderAction(org.telegram.messenger.R.drawable.filled_profile_edit_24, "Название") { rename() })
+                if (current.canAddMembers(MaxStore.accountId)) actions.add(HeaderAction(org.telegram.messenger.R.drawable.filled_profile_member_24, "Добавить") { addMembers() })
+                if (current.canEditInfo(MaxStore.accountId)) actions.add(HeaderAction(org.telegram.messenger.R.drawable.filled_profile_edit_24, "Название") { rename() })
+                actions.add(HeaderAction(org.telegram.messenger.R.drawable.leave, "Выйти") { leave() })
+            }
+            if (current != null && current.isChannel) {
+                if (current.ownerId == MaxStore.accountId) actions.add(HeaderAction(org.telegram.messenger.R.drawable.filled_profile_edit_24, "Название") { rename() })
                 actions.add(HeaderAction(org.telegram.messenger.R.drawable.leave, "Выйти") { leave() })
             }
             rows.add(Row.Header(current?.avatarKey ?: chatId, title, current?.avatarUrl, subtitle, actions))
             val description = chatRaw?.optString("description", "")?.trim()?.ifEmpty { null } ?: current?.description
             if (!description.isNullOrEmpty()) rows.add(Row.Info(description, "Описание", multiline = true) { copy(description, "Текст") })
             val link = chatRaw?.optString("link", "")?.ifEmpty { null } ?: current?.link
-            if (!link.isNullOrEmpty()) {
+            if (!link.isNullOrEmpty() && (current?.isChannel == true || current?.isAdmin(MaxStore.accountId) == true || current?.options?.contains("MEMBERS_CAN_SEE_PRIVATE_LINK") == true)) {
                 val full = linkText(link)
                 rows.add(Row.Info(full, "Ссылка") { copy(full, "Адрес") })
             }
             rows.add(Row.Info(chatId.toString(), "ID чата") { copy(chatId.toString(), "ID") })
+            if (current != null && !current.isDialog) {
+                if (current.canEditInfo(MaxStore.accountId)) rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_photos, "Изменить фото") { pickChatPhoto() })
+                if (current.isAdmin(MaxStore.accountId)) rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_edit, "Настройки чата") { chatSettings() })
+                val invite = chatRaw?.optString("link", "")?.ifEmpty { null } ?: current.link
+                if (!invite.isNullOrEmpty() && (current.isChannel || current.isAdmin(MaxStore.accountId) || "MEMBERS_CAN_SEE_PRIVATE_LINK" in current.options)) {
+                    rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_contact_add, "Пригласить по ссылке") { inviteLink(invite) })
+                }
+                if (current.ownerId != 0L) rows.add(Row.Info(MaxContacts.get(current.ownerId)?.name ?: current.ownerId.toString(), "Владелец") {
+                    presentFragment(MaxProfileFragment(0L, current.ownerId))
+                })
+                current.adminIds.filter { it != current.ownerId }.forEach { id ->
+                    rows.add(Row.Info(MaxContacts.get(id)?.name ?: id.toString(), "Администратор") { presentFragment(MaxProfileFragment(0L, id)) })
+                }
+                val muted = MaxClient.isMuted(chatId)
+                rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_edit, if (muted) "Включить уведомления" else "Выключить уведомления") {
+                    MaxClient.setMuted(chatId, !muted) { error -> AndroidUtilities.runOnUIThread {
+                        if (error != null) toast("Не удалось сохранить: " + MaxLog.describe(error)) else rebuild()
+                    } }
+                })
+            }
             rows.add(Row.Shadow)
             addMediaRows()
-            if (current != null && current.isGroup || members.isNotEmpty()) {
-                rows.add(Row.Section(if (members.isNotEmpty()) MaxText.members(members.size) else "Участники"))
-                if (current != null && current.isGroup) {
+            if (current != null && !current.isDialog) {
+                rows.add(Row.Section(if (current.participantsCount > 0) MaxText.members(current.participantsCount) else "Участники"))
+                if (current.canAddMembers(MaxStore.accountId)) {
                     rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_contact_add, "Добавить участников") { addMembers() })
                 }
-                members.forEach { rows.add(Row.Member(it)) }
+                members.sortedWith(compareBy<MaxContact> { if (it.id == current.ownerId) 0 else if (it.id in current.adminIds) 1 else 2 }.thenBy { it.name.lowercase() })
+                    .forEach { rows.add(Row.Member(it)) }
+                if (membersLoading) rows.add(Row.Section("Загрузка участников…"))
+                else if (membersError) rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_search, "Повторить загрузку участников") { loadMoreMembers() })
+                else if (!membersEnd) rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_search, "Показать ещё участников") { loadMoreMembers() })
                 rows.add(Row.Shadow)
             }
             if (current != null && current.isGroup) {
                 rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_leave, "Покинуть группу", red = true) { leave() })
+                rows.add(Row.Shadow)
+            }
+            if (current != null && current.isChannel) {
+                rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_leave, "Покинуть канал", red = true) { leave() })
                 rows.add(Row.Shadow)
             }
         }
@@ -475,6 +690,19 @@ class MaxProfileFragment(private val chatId: Long, private val userId: Long) :
             !page.end -> rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_search, "Показать ещё") { loadContent(selectedContent) })
         }
         rows.add(Row.Shadow)
+    }
+
+    override fun onChatsChanged() {
+        AndroidUtilities.runOnUIThread { if (!destroyed) rebuild() }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (!destroyed && ::listView.isInitialized && userId == 0L) loadDetails()
+    }
+
+    override fun onSessionReady() {
+        AndroidUtilities.runOnUIThread { if (!destroyed && ::listView.isInitialized && userId == 0L) { reloadMembers(); loadDetails() } }
     }
 
     private fun openShared(message: MaxMessage, attach: MaxAttach) {

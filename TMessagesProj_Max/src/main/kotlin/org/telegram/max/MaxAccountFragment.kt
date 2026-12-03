@@ -46,6 +46,12 @@ class MaxAccountFragment : BaseFragment(), MaxClient.Listener {
     private lateinit var listView: RecyclerListView
     private var sessions: List<MaxClient.SessionInfo>? = null
     private var blocked: List<MaxContact>? = null
+    private var sessionsError = false
+    private var blockedError = false
+    private var destroyed = false
+    private var busy = false
+    private var generation = 0
+    private val accountId = MaxStore.accountId
 
     override fun createView(context: Context): View {
         actionBar.setBackButtonImage(org.telegram.messenger.R.drawable.ic_ab_back)
@@ -84,6 +90,8 @@ class MaxAccountFragment : BaseFragment(), MaxClient.Listener {
     }
 
     override fun onFragmentDestroy() {
+        destroyed = true
+        generation++
         MaxClient.removeListener(this)
         super.onFragmentDestroy()
     }
@@ -93,14 +101,233 @@ class MaxAccountFragment : BaseFragment(), MaxClient.Listener {
     }
 
     private fun load() {
-        MaxClient.sessions { list, _ -> AndroidUtilities.runOnUIThread { sessions = list ?: emptyList(); rebuild() } }
-        MaxClient.blocked { list, _ -> AndroidUtilities.runOnUIThread { blocked = list ?: emptyList(); rebuild() } }
+        if (destroyed || MaxStore.accountId != accountId) return
+        val current = ++generation
+        sessionsError = false
+        blockedError = false
+        MaxClient.sessions { list, error -> AndroidUtilities.runOnUIThread {
+            if (destroyed || MaxStore.accountId != accountId || current != generation) return@runOnUIThread
+            sessionsError = error != null
+            if (list != null) sessions = list
+            rebuild()
+        } }
+        MaxClient.blocked { list, error -> AndroidUtilities.runOnUIThread {
+            if (destroyed || MaxStore.accountId != accountId || current != generation) return@runOnUIThread
+            blockedError = error != null
+            if (list != null) blocked = list
+            rebuild()
+        } }
+    }
+
+    override fun onSessionReady() {
+        AndroidUtilities.runOnUIThread { if (!destroyed && ::listView.isInitialized) { load(); rebuild() } }
     }
 
     private fun me(): MaxContact? = MaxContacts.get(MaxStore.accountId)
 
+    private fun privacy() {
+        val context = parentActivity ?: return
+        if (busy) return
+        val config = MaxClient.privacySettings()
+        if (config == null) { toast("Настройки ещё не получены. Обновите соединение и повторите"); return }
+        val choices = listOf(
+            "INCOMING_CALL" to "Кто может звонить",
+            "CHATS_INVITE" to "Кто может приглашать в чаты",
+            "SEARCH_BY_PHONE" to "Кто может найти по номеру",
+            "PHONE_NUMBER_PRIVACY" to "Кто видит номер телефона",
+            "HIDDEN" to "Скрывать время посещения",
+            "SHOW_READ_MARK" to "Показывать отметки прочтения",
+            "AUDIO_TRANSCRIPTION_ENABLED" to "Расшифровка голосовых",
+            "PUSH_DETAILS" to "Текст сообщения в уведомлении",
+            "UNSAFE_FILES" to "Разрешать небезопасные файлы",
+            "ALT_KEYBOARD" to "Альтернативная клавиатура"
+        )
+        fun value(key: String): String = when (val v = config.opt(key)) {
+            true -> "Включено"
+            false -> "Выключено"
+            "ALL" -> "Все"
+            "CONTACTS" -> "Контакты"
+            "NOBODY", "NONE" -> "Никто"
+            else -> "Не получено"
+        }
+        showDialog(AlertDialog.Builder(context).setTitle("Конфиденциальность MAX")
+            .setItems(choices.map { (key, label) -> "$label: ${value(key)}" }.toTypedArray()) { _, index ->
+                val (key, label) = choices[index]
+                fun save(value: Any) {
+                    if (busy || destroyed) return
+                    busy = true
+                    MaxClient.updatePrivacy(key, value) { _, error -> AndroidUtilities.runOnUIThread {
+                        busy = false
+                        if (!destroyed) { toast(if (error == null) "Настройка сохранена" else "Не удалось сохранить настройку"); privacy() }
+                    } }
+                }
+                if (config.optBoolean("SAFE_MODE", false) && index <= 4) {
+                    toast("Эта настройка ограничена безопасным режимом MAX")
+                    return@setItems
+                }
+                if (index < 4) {
+                    val values = if (key == "PHONE_NUMBER_PRIVACY") listOf("ALL", "CONTACTS", "NOBODY") else listOf("ALL", "CONTACTS")
+                    showDialog(AlertDialog.Builder(context).setTitle(label)
+                        .setItems(values.map { when (it) { "ALL" -> "Все"; "CONTACTS" -> "Мои контакты"; else -> "Никто" } }.toTypedArray()) { _, i -> save(values[i]) }
+                        .setNegativeButton("Отмена", null).create())
+                } else {
+                    if (!config.has(key)) { toast("Текущее значение не получено от сервера"); return@setItems }
+                    val enabled = !config.optBoolean(key)
+                    val message = when (key) {
+                        "HIDDEN" -> "Изменится видимость вашего посещения. Вы также можете перестать видеть время посещения других людей."
+                        "UNSAFE_FILES" -> "Небезопасные файлы могут содержать вредоносные программы. Открывайте только файлы из доверенных источников."
+                        else -> "Изменить настройку?"
+                    }
+                    showDialog(AlertDialog.Builder(context).setTitle(label).setMessage(message)
+                        .setPositiveButton(if (enabled) "Включить" else "Выключить") { _, _ -> save(enabled) }
+                        .setNegativeButton("Отмена", null).create())
+                }
+            }.setNegativeButton("Закрыть", null).create())
+    }
+
+    private fun openPassword() {
+        if (busy || destroyed || MaxStore.accountId != accountId) return
+        busy = true
+        MaxClient.twoFactorPanel { panel, error -> AndroidUtilities.runOnUIThread {
+            busy = false
+            if (destroyed) return@runOnUIThread
+            if (panel == null || error != null) { toast("Не удалось получить состояние облачного пароля"); return@runOnUIThread }
+            if (!panel.enabled) passwordForm(panel)
+            else secretField("Облачный пароль", "Текущий пароль", password = true) { password ->
+                if (busy) return@secretField
+                busy = true
+                MaxClient.checkTwoFactor(panel.trackId, password) { failure -> AndroidUtilities.runOnUIThread {
+                    busy = false
+                    if (destroyed) return@runOnUIThread
+                    if (failure != null) toast("Пароль не принят. Попробуйте снова") else passwordActions(panel)
+                } }
+            }
+        } }
+    }
+
+    private fun secretField(title: String, hint: String, password: Boolean = false, onDone: (String) -> Unit) {
+        if (destroyed || MaxStore.accountId != accountId) return
+        val context = parentActivity ?: return
+        val field = input(context, hint, "")
+        field.inputType = if (password) InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD else InputType.TYPE_CLASS_TEXT
+        field.isSaveEnabled = false
+        val box = LinearLayout(context).apply { setPadding(AndroidUtilities.dp(24f), 0, AndroidUtilities.dp(24f), 0); addView(field) }
+        showDialog(AlertDialog.Builder(context).setTitle(title).setView(box)
+            .setPositiveButton("Далее") { _, _ ->
+                val value = field.text.toString()
+                field.setText("")
+                if (destroyed || MaxStore.accountId != accountId) return@setPositiveButton
+                if (value.isNotEmpty()) onDone(value) else toast("Поле не должно быть пустым")
+            }.setNegativeButton("Отмена") { _, _ -> field.setText("") }.create())
+    }
+
+    private fun passwordActions(panel: MaxClient.TwoFactorPanel) {
+        val context = parentActivity ?: return
+        showDialog(AlertDialog.Builder(context).setTitle("Облачный пароль включён")
+            .setItems(arrayOf("Изменить пароль", "Изменить почту восстановления", "Отключить облачный пароль")) { _, index ->
+                when (index) {
+                    0 -> passwordForm(panel)
+                    1 -> recoveryEmail(panel.trackId) { commitPassword(panel, null, null, true, emailOnly = true) }
+                    2 -> showDialog(AlertDialog.Builder(context).setTitle("Отключить облачный пароль?")
+                        .setMessage("Дополнительная защита входа будет отключена на всём аккаунте MAX.")
+                        .setPositiveButton("Отключить") { _, _ -> commitPassword(panel, null, null, false, remove = true) }
+                        .setNegativeButton("Отмена", null).create())
+                }
+            }.setNegativeButton("Закрыть", null).create())
+    }
+
+    private fun passwordForm(panel: MaxClient.TwoFactorPanel) {
+        val context = parentActivity ?: return
+        val first = input(context, "Новый пароль", "")
+        val second = input(context, "Повторите пароль", "")
+        val hint = input(context, "Подсказка (необязательно)", "")
+        listOf(first, second).forEach {
+            it.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            it.isSaveEnabled = false
+        }
+        hint.isSaveEnabled = false
+        val box = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(AndroidUtilities.dp(24f), 0, AndroidUtilities.dp(24f), 0)
+            addView(first); addView(second); addView(hint)
+        }
+        showDialog(AlertDialog.Builder(context).setTitle(if (panel.enabled) "Изменить облачный пароль" else "Включить облачный пароль")
+            .setView(box).setPositiveButton("Далее") { _, _ ->
+                val password = first.text.toString()
+                val repeated = second.text.toString()
+                val help = hint.text.toString().trim().ifEmpty { null }
+                first.setText(""); second.setText(""); hint.setText("")
+                if (password.isEmpty() || password != repeated) { toast("Пароли пустые или не совпадают"); return@setPositiveButton }
+                if (help != null && help.contains(password, ignoreCase = true)) { toast("Подсказка не должна содержать пароль"); return@setPositiveButton }
+                if (panel.enabled) commitPassword(panel, password, help, false)
+                else {
+                    if (busy) return@setPositiveButton
+                    busy = true
+                    MaxClient.prepareTwoFactor(panel.trackId, password, help) { failure -> AndroidUtilities.runOnUIThread {
+                    busy = false
+                    if (destroyed) return@runOnUIThread
+                    if (failure != null) { toast("Пароль или подсказка не приняты. Откройте настройку заново"); return@runOnUIThread }
+                    showDialog(AlertDialog.Builder(context).setTitle("Почта восстановления")
+                    .setMessage("Почта поможет восстановить доступ, если вы забудете облачный пароль.")
+                    .setPositiveButton("Добавить почту") { _, _ -> recoveryEmail(panel.trackId) { commitPassword(panel, password, help, true) } }
+                    .setNegativeButton("Без почты") { _, _ ->
+                        showDialog(AlertDialog.Builder(context).setTitle("Продолжить без почты?")
+                            .setMessage("При потере пароля восстановить доступ может быть невозможно.")
+                            .setPositiveButton("Продолжить") { _, _ -> commitPassword(panel, password, help, false) }
+                            .setNegativeButton("Отмена", null).create())
+                    }.create())
+                    } }
+                }
+            }.setNegativeButton("Отмена") { _, _ -> first.setText(""); second.setText(""); hint.setText("") }.create())
+    }
+
+    private fun recoveryEmail(track: String, onVerified: () -> Unit) {
+        secretField("Почта восстановления", "Адрес электронной почты") { email ->
+            if (busy) return@secretField
+            busy = true
+            MaxClient.verifyRecoveryEmail(track, email.trim()) { _, error -> AndroidUtilities.runOnUIThread {
+                busy = false
+                if (destroyed) return@runOnUIThread
+                if (error != null) { toast("Не удалось отправить код на почту"); return@runOnUIThread }
+                fun askCode() {
+                    secretField("Подтверждение почты", "Код из письма") { code ->
+                        if (busy) return@secretField
+                        busy = true
+                        MaxClient.checkRecoveryCode(track, code.trim()) { failure -> AndroidUtilities.runOnUIThread {
+                            busy = false
+                            if (!destroyed) {
+                                if (failure == null) onVerified() else { toast("Код не принят. Попробуйте снова"); askCode() }
+                            }
+                        } }
+                    }
+                }
+                askCode()
+            } }
+        }
+    }
+
+    private fun commitPassword(panel: MaxClient.TwoFactorPanel, password: String?, hint: String?, email: Boolean,
+                               remove: Boolean = false, emailOnly: Boolean = false) {
+        if (busy || destroyed || MaxStore.accountId != accountId) return
+        busy = true
+        MaxClient.saveTwoFactor(panel.trackId, password, hint, panel.enabled, email, remove, emailOnly) { error -> AndroidUtilities.runOnUIThread {
+            busy = false
+            if (destroyed) return@runOnUIThread
+            if (error != null) toast("Изменение не подтверждено. Проверьте состояние облачного пароля перед повтором")
+            else {
+                MaxClient.twoFactorPanel { fresh, failure -> AndroidUtilities.runOnUIThread {
+                    if (!destroyed) toast(
+                        if (failure != null || fresh == null) "Запрос принят. Проверьте состояние облачного пароля"
+                        else if (fresh.enabled == remove) "Состояние пока не изменилось. Проверьте позже перед повтором"
+                        else if (fresh.enabled) "Облачный пароль включён" else "Облачный пароль выключен"
+                    )
+                } }
+            }
+        } }
+    }
+
     private fun rebuild() {
-        if (!::listView.isInitialized) return
+        if (destroyed || MaxStore.accountId != accountId || !::listView.isInitialized) return
         rows.clear()
         rows.add(Row.Header)
         val me = me()
@@ -112,11 +339,15 @@ class MaxAccountFragment : BaseFragment(), MaxClient.Listener {
         rows.add(Row.Shadow)
         rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_edit, "Изменить имя") { editName() })
         rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_addphoto, "Сменить фото") { pickPhoto() })
+        rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_edit, "Конфиденциальность") { privacy() })
+        rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_block, "Облачный пароль") { openPassword() })
+        rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_retry, "Обновить данные аккаунта") { load(); rebuild() })
         rows.add(Row.Shadow)
 
         rows.add(Row.Section("Активные сеансы"))
         val list = sessions
         when {
+            sessionsError -> rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_retry, "Не удалось загрузить сеансы — повторить") { load(); rebuild() })
             list == null -> rows.add(Row.Note("Загружаем…"))
             else -> {
                 val fmt = SimpleDateFormat("d MMM, HH:mm", Locale("ru"))
@@ -135,11 +366,26 @@ class MaxAccountFragment : BaseFragment(), MaxClient.Listener {
         rows.add(Row.Section("Чёрный список"))
         val blockedList = blocked
         when {
+            blockedError -> rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_retry, "Не удалось загрузить чёрный список — повторить") { load(); rebuild() })
             blockedList == null -> rows.add(Row.Note("Загружаем…"))
             blockedList.isEmpty() -> rows.add(Row.Note("Никого нет"))
             else -> blockedList.forEach { rows.add(Row.Person(it)) }
         }
         rows.add(Row.Shadow)
+        rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_contact_add, "Заблокировать пользователя") {
+            presentFragment(MaxContactPickerFragment("Заблокировать", (blocked ?: emptyList()).map { it.id }.toSet()) { ids ->
+                if (ids.size != 1) { toast("Выберите одного пользователя"); return@MaxContactPickerFragment }
+                val id = ids.first()
+                val context = parentActivity ?: return@MaxContactPickerFragment
+                showDialog(AlertDialog.Builder(context).setTitle("Заблокировать пользователя")
+                    .setMessage("Заблокировать ${MaxContacts.get(id)?.name ?: id}?")
+                    .setPositiveButton("Заблокировать") { _, _ ->
+                        MaxClient.setBlocked(id, true) { error -> AndroidUtilities.runOnUIThread {
+                            if (error != null) toast("Не удалось заблокировать") else load()
+                        } }
+                    }.setNegativeButton("Отмена", null).create())
+            })
+        })
         rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_leave, "Выйти из MAX", red = true) { confirmLogout() })
         rows.add(Row.Shadow)
         adapter.notifyDataSetChanged()
@@ -201,13 +447,42 @@ class MaxAccountFragment : BaseFragment(), MaxClient.Listener {
         toast("Загружаем фото…")
         Thread {
             try {
-                val raw = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: throw IllegalStateException("фото не открылось")
+                val raw = context.contentResolver.openInputStream(uri)?.use { stream ->
+                    val output = java.io.ByteArrayOutputStream()
+                    val buffer = ByteArray(16384)
+                    var total = 0
+                    while (true) {
+                        val count = stream.read(buffer)
+                        if (count < 0) break
+                        total += count
+                        require(total <= 8 * 1024 * 1024) { "Фото больше 8 МБ" }
+                        output.write(buffer, 0, count)
+                    }
+                    output.toByteArray()
+                } ?: throw IllegalStateException("фото не открылось")
                 val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.size, bounds)
                 var sample = 1
                 while (bounds.outWidth / sample > 1280 || bounds.outHeight / sample > 1280) sample *= 2
                 val bitmap = android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.size, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample })
-                val bytes = if (bitmap == null) raw else java.io.ByteArrayOutputStream().also { bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, it) }.toByteArray()
+                require(bitmap != null) { "Не удалось обработать фото" }
+                val matrix = android.graphics.Matrix()
+                val orientation = try { android.media.ExifInterface(java.io.ByteArrayInputStream(raw)).getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, 1) } catch (_: Exception) { 1 }
+                when (orientation) {
+                    2 -> matrix.setScale(-1f, 1f)
+                    3 -> matrix.setRotate(180f)
+                    4 -> matrix.setScale(1f, -1f)
+                    5 -> { matrix.setRotate(90f); matrix.postScale(-1f, 1f) }
+                    6 -> matrix.setRotate(90f)
+                    7 -> { matrix.setRotate(-90f); matrix.postScale(-1f, 1f) }
+                    8 -> matrix.setRotate(-90f)
+                }
+                val oriented = try { if (matrix.isIdentity) bitmap else android.graphics.Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true) }
+                    catch (e: Throwable) { bitmap.recycle(); throw e }
+                val bytes = try { java.io.ByteArrayOutputStream().use { out ->
+                    require(oriented.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, out))
+                    out.toByteArray()
+                } } finally { if (oriented !== bitmap) oriented.recycle(); bitmap.recycle() }
                 MaxClient.updateProfilePhoto(bytes) { e -> toast(if (e == null) "Фото обновлено" else "Не получилось: " + MaxLog.describe(e)) }
             } catch (e: Throwable) {
                 toast("Не получилось: " + MaxLog.describe(e))
@@ -222,9 +497,15 @@ class MaxAccountFragment : BaseFragment(), MaxClient.Listener {
                 .setTitle("Завершить другие сеансы")
                 .setMessage("Выйти из MAX на всех устройствах, кроме этого?")
                 .setPositiveButton("Завершить") { _, _ ->
+                    if (busy || destroyed || MaxStore.accountId != accountId) return@setPositiveButton
+                    busy = true
                     MaxClient.closeOtherSessions { e ->
-                        toast(if (e == null) "Другие сеансы завершены" else "Не получилось: " + MaxLog.describe(e))
-                        if (e == null) MaxClient.sessions { list, _ -> AndroidUtilities.runOnUIThread { sessions = list; rebuild() } }
+                        AndroidUtilities.runOnUIThread {
+                            busy = false
+                            if (destroyed || MaxStore.accountId != accountId) return@runOnUIThread
+                            toast(if (e == null) "Другие сеансы завершены" else "Не удалось завершить сеансы")
+                            if (e == null) load()
+                        }
                     }
                 }
                 .setNegativeButton("Отмена", null)
@@ -239,8 +520,12 @@ class MaxAccountFragment : BaseFragment(), MaxClient.Listener {
                 .setTitle("Разблокировать")
                 .setMessage("Разблокировать ${contact.name}?")
                 .setPositiveButton("Разблокировать") { _, _ ->
+                    if (busy || destroyed || MaxStore.accountId != accountId) return@setPositiveButton
+                    busy = true
                     MaxClient.setBlocked(contact.id, false) { e ->
                         AndroidUtilities.runOnUIThread {
+                            busy = false
+                            if (destroyed || MaxStore.accountId != accountId) return@runOnUIThread
                             if (e != null) toast("Не получилось: " + MaxLog.describe(e))
                             else {
                                 blocked = blocked?.filter { it.id != contact.id }
@@ -271,6 +556,7 @@ class MaxAccountFragment : BaseFragment(), MaxClient.Listener {
 
     private fun toast(text: String) {
         AndroidUtilities.runOnUIThread {
+            if (destroyed) return@runOnUIThread
             val context = parentActivity ?: return@runOnUIThread
             Toast.makeText(context, text, Toast.LENGTH_SHORT).show()
         }
