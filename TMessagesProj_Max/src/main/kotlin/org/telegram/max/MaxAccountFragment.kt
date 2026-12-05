@@ -51,6 +51,8 @@ class MaxAccountFragment : BaseFragment(), MaxClient.Listener {
     private var destroyed = false
     private var busy = false
     private var generation = 0
+    private var logoutBusy = false
+    private var logoutOperation = 0
     private val accountId = MaxStore.accountId
 
     override fun createView(context: Context): View {
@@ -540,18 +542,35 @@ class MaxAccountFragment : BaseFragment(), MaxClient.Listener {
     }
 
     private fun confirmLogout() {
+        if (destroyed || logoutBusy) return
         val context = parentActivity ?: return
         showDialog(
             AlertDialog.Builder(context)
                 .setTitle("Выйти из MAX")
                 .setMessage("Аккаунт MAX будет отключён на этом устройстве. Telegram это не затронет.")
                 .setPositiveButton("Выйти") { _, _ ->
-                    MaxClient.logout()
-                    finishFragment()
+                    performLogout()
                 }
                 .setNegativeButton("Отмена", null)
                 .create()
         )
+    }
+
+    private fun performLogout() {
+        if (destroyed || logoutBusy) return
+        logoutBusy = true
+        val operation = ++logoutOperation
+        MaxClient.logout { error -> AndroidUtilities.runOnUIThread {
+            if (destroyed || operation != logoutOperation) return@runOnUIThread
+            logoutBusy = false
+            if (error == null) finishFragment() else {
+                val context = parentActivity ?: return@runOnUIThread
+                showDialog(AlertDialog.Builder(context).setTitle("Не удалось выйти")
+                    .setMessage("Не удалось сохранить выход. Отправка отключена. Повторите завершение выхода.")
+                    .setPositiveButton("Повторить") { _, _ -> performLogout() }
+                    .setNegativeButton("Отмена", null).create())
+            }
+        } }
     }
 
     private fun toast(text: String) {

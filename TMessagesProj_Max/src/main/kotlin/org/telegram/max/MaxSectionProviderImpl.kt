@@ -14,7 +14,9 @@ class MaxSectionProviderImpl : MaxSection.Provider {
     override fun createTabFragment(): BaseFragment = MaxDialogsFragment(inTab = true)
 
     override fun createChatFragment(chatId: Long): BaseFragment? {
-        if (!MaxClient.isLoggedIn) return null
+        val state = MaxAuthRuntime.cachedView()
+        if (!MaxClient.isLoggedIn || state?.canReconnect != true || state.accountId == null || state.namespace.isNullOrBlank())
+            return MaxLoginFragment(pendingChatId = chatId)
         // После перезапуска процесса уведомление ещё может висеть: поднимаем кеш и связь.
         MaxClient.restoreFromCache()
         MaxClient.start { }

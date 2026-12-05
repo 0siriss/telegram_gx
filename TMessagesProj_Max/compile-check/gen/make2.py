@@ -35,6 +35,25 @@ write("org.telegram.ui.ActionBar","ActionBarMenuItem",
     }
 """ + M("org/telegram/ui/ActionBar/ActionBarMenuItem.java", ["addSubItem","setIsSearchField","setSearchFieldHint","setActionBarMenuItemSearchListener","openSearch"]) + "\n}", UI)
 
+write("org.telegram.ui.ActionBar", "BottomSheet",
+"""public class BottomSheet extends Dialog {
+    public BottomSheet(Context context, boolean needFocus) { super(context); }
+    public static class Builder {
+        public BottomSheet create() { return null; }
+    }
+}""", UI)
+
+# Exact date/time picker boundary from AlertsCreator.java; no Telegram account argument.
+write("org.telegram.ui.Components", "AlertsCreator",
+"""public class AlertsCreator {
+    public interface ScheduleDatePickerDelegate {
+        void didSelectDate(boolean notify, int scheduleDate, int scheduleRepeatPeriod);
+    }
+    public static org.telegram.ui.ActionBar.BottomSheet.Builder createDatePickerDialog(
+        Context context, String title, String button, long currentDate,
+        ScheduleDatePickerDelegate datePickerDelegate) { return null; }
+}""", UI)
+
 write("org.telegram.ui.ActionBar","AlertDialog",
 """public class AlertDialog extends Dialog {
     public AlertDialog(Context context, int progressStyle) { super(context); }
@@ -105,6 +124,7 @@ write("androidx.recyclerview.widget","RecyclerView",
     public abstract static class Adapter<VH extends ViewHolder> {
         public abstract VH onCreateViewHolder(ViewGroup parent, int viewType);
         public abstract void onBindViewHolder(VH holder, int position);
+        public void onViewRecycled(VH holder) {}
         public abstract int getItemCount();
         public int getItemViewType(int position) { return 0; }
         public long getItemId(int position) { return 0; }
@@ -154,7 +174,28 @@ write("org.telegram.ui.Components","RecyclerListView",
 }""", UI)
 
 write("org.telegram.ui.Components","BackupImageView",
-"public class BackupImageView extends View {\n    public BackupImageView(Context context) { super(context); }\n" + M("org/telegram/ui/Components/BackupImageView.java", ["setRoundRadius","setImageBitmap","setImageDrawable","setImageResource"]) + "\n}", UI)
+"public class BackupImageView extends View {\n    public BackupImageView(Context context) { super(context); }\n" + M("org/telegram/ui/Components/BackupImageView.java", ["setRoundRadius","setImageBitmap","setImageDrawable","setImageResource","setAspectFit"]) + "\n}", UI)
+
+# Local-file animation surface, verified against RLottieDrawable/RLottieImageView.
+write("org.telegram.ui.Components", "BitmapsCache", """public class BitmapsCache {
+    public static class CacheOptions {}
+}""", UI)
+write("org.telegram.ui.Components", "RLottieDrawable", """public class RLottieDrawable extends android.graphics.drawable.Drawable {
+    public RLottieDrawable(java.io.File file, String json, int w, int h, BitmapsCache.CacheOptions options, boolean limitFps, int[] colors, int fitz, boolean singleChannel) {}
+    public void recycle(boolean uiThread) {}
+    public final int getFramesCount() { return 0; }
+    public final long getDuration() { return 0; }
+    public void draw(android.graphics.Canvas canvas) {}
+    public void setAlpha(int alpha) {}
+    public void setColorFilter(android.graphics.ColorFilter filter) {}
+    public int getOpacity() { return 0; }
+}""", UI)
+write("org.telegram.ui.Components", "RLottieImageView", """public class RLottieImageView extends android.widget.ImageView {
+    public RLottieImageView(Context context) { super(context); }
+    public void setAnimation(RLottieDrawable drawable) {}
+    public void clearAnimationDrawable() {}
+    public void playAnimation() {}
+}""", UI)
 
 write("org.telegram.ui.Components","AvatarDrawable",
 """public class AvatarDrawable extends Drawable {
@@ -391,4 +432,39 @@ write("org.telegram.ui.Cells","TextInfoPrivacyCell",
 """public class TextInfoPrivacyCell extends FrameLayout {
     public TextInfoPrivacyCell(Context context) { super(context); }
     public void setText(CharSequence text) { }
+}""", UI)
+
+# Local-only MAX round recorder adapter. Signatures: RoundVideoSession.java.
+write("org.telegram.utils.camera.roundvideo", "RoundVideoSession", """public class RoundVideoSession {
+    public enum CameraFacing { FRONT, BACK }
+    public enum OutputResolution { P480, P360 }
+    public enum CameraResolution { HIGH, MEDIUM, LOW }
+    public enum FrameRate { FPS_30, FPS_60 }
+    public interface Listener {
+        default void onCompleted(Result result) {}
+        default void onError(Exception error) {}
+    }
+    public interface OutputListener {}
+    public static class Result {
+        public java.io.File getFile() { return null; }
+        public long getDurationMs() { return 0; }
+        public boolean hasAudio() { return false; }
+    }
+    public static class Builder {
+        public Builder(Context context, android.view.TextureView preview) {}
+        public Builder setOutputDirectory(java.io.File file) { return this; }
+        public Builder setInitialFacing(CameraFacing value) { return this; }
+        public Builder setOutputResolution(OutputResolution value) { return this; }
+        public Builder setVideoBitrate(int value) { return this; }
+        public Builder setCameraResolution(CameraResolution value) { return this; }
+        public Builder setFrameRate(FrameRate value) { return this; }
+        public Builder setCompositionEnabled(boolean value) { return this; }
+        public Builder setListener(Listener value) { return this; }
+        public Builder setOutputListener(OutputListener value) { return this; }
+        public RoundVideoSession build() { return null; }
+    }
+    public boolean start() { return true; }
+    public boolean finish(boolean includeAudio) { return true; }
+    public boolean cancel() { return true; }
+    public void release() {}
 }""", UI)

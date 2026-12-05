@@ -19,6 +19,8 @@ import ru.kolibri.SessionState
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.IdentityHashMap
+import java.util.concurrent.Executors
 
 /**
  * Сессия MAX поверх ядра kolibri. Живёт отдельно от MTProto: свой сокет, свой токен,
@@ -32,6 +34,8 @@ import java.net.URL
  * состояние сессии».
  */
 object MaxClient {
+
+    data class TextOutboxView(val records: List<MaxOutboxRecord>, val recoveryRequired: Boolean)
 
     /**
      * Параметры клиента сверены с Komet, который у пользователя работает. Пара «версия +
@@ -105,6 +109,8 @@ private const val OP_AUDIO_TRANSCRIPTION = 202
     private const val OP_STORIES_MARK = 214
     private const val OP_STORIES_SEND = 215
     private const val OP_MSG_CANCEL_REACTION = 179
+    private val reactionRequests = java.util.concurrent.ConcurrentHashMap<Pair<Long, Long>, Long>()
+    private val reactionSequence = java.util.concurrent.atomic.AtomicLong()
 
     private const val PUSH_MESSAGE = 128
     private const val PUSH_TYPING = 129
@@ -122,11 +128,37 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
     @Volatile
     private var authorized = false
 
+    /** Invalidates screen work even when the next login uses the same MAX account. */
+    @Volatile
+    var accountEpoch: Long = 0L
+        private set
+
     private var callsSeed: Long = 0
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var pushJob: Job? = null
     private var livenessJob: Job? = null
     private val connectLock = Any()
+    /** Short admission boundary: never hold across disk, JNI, or UI callbacks. */
+    private val authAdmissionLock = Any()
+    @Volatile private var authRetirementPending = false
+    @Volatile private var authRuntimeInitialized = false
+    @Volatile private var retiringNamespace: String? = null
+    @Volatile private var retirementWorkerQueued = false
+    private val retirementCallbacks = ArrayList<(Throwable?) -> Unit>()
+    private var nextPhysicalGeneration = 1L
+    @Volatile private var physicalGeneration = 0L
+    @Volatile private var currentPendingAuth: PendingAuth? = null
+    private data class TextQueueProof(val session: Session, val physicalGeneration: Long, val epoch: Long, val ticket: Long)
+    @Volatile private var textQueueProof: TextQueueProof? = null
+    private val textOutboxWorker = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "max-text-outbox").apply { isDaemon = true }
+    }
+    private data class TextOutboxIdentity(val namespace: String, val accountId: Long, val epoch: Long)
+    private val textOutboxLock = Any()
+    @Volatile private var textOutboxIdentity: TextOutboxIdentity? = null
+    @Volatile private var textOutboxRuntimeDirectory: File? = null
+    @Volatile private var textOutboxRuntime: MaxOutboxRuntime? = null
+    private val sessionPins = IdentityHashMap<Session, Int>()
 
     @Volatile
     var chats: List<MaxChat> = emptyList()
@@ -186,6 +218,7 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
         fun onReactionsChanged(chatId: Long, messageId: Long, reactions: MaxReactions?) {}
         fun onStoriesChanged() {}
         fun onPollChanged(chatId: Long, messageId: Long) {}
+        fun onTextOutboxChanged(chatId: Long) {}
         fun onStateChanged() {}
         /** Успешный вход новой сессии, включая переподключение. */
         fun onSessionReady() {}
@@ -246,11 +279,18 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
      * есть токен). Под блокировкой: два экрана могут позвать запрос одновременно.
      */
     private fun ensureOnline() {
+        ensureAuthRuntime()
+        requireOrdinaryAuthAvailable()
         synchronized(connectLock) {
             configureCore()
             if (!healthy(session)) openFresh()
             val token = MaxStore.token
-            if (!authorized && token != null) loginRaw(token)
+            if (!authorized && token != null) {
+                val live = session ?: throw IllegalStateException("нет соединения с MAX")
+                val generation = physicalGeneration
+                val ticket = MaxAuthRuntime.serialized { owner -> owner.beginSession(generation) }
+                loginRaw(token, live, generation, ticket, interactive = true)
+            }
         }
         startLiveness()
     }
@@ -258,14 +298,25 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
     /** Новая сессия с нуля: старую закрываем, хосты пробуем по очереди. */
     private fun openFresh() {
         dropSessionLocked()
+        val epoch = accountEpoch
         var last: Throwable? = null
         for (host in HOSTS) {
             val candidate = openSession(host)
             try {
                 note("хост: $host")
                 handshake(candidate)
-                session = candidate
-                startPushLoop(candidate)
+                val accepted = synchronized(authAdmissionLock) {
+                    if (authRetirementPending || accountEpoch != epoch) false else {
+                        session = candidate
+                        physicalGeneration = nextPhysicalGeneration++
+                        authorized = false
+                        currentPendingAuth = null
+                        textQueueProof = null
+                        true
+                    }
+                }
+                if (!accepted) throw staleAuthAttempt()
+                startPushLoop(candidate, epoch, physicalGeneration)
                 return
             } catch (e: Throwable) {
                 last = e
@@ -278,11 +329,17 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
 
     private fun dropSessionLocked() {
         securityTracks.clear()
-        authorized = false
+        val previous = synchronized(authAdmissionLock) {
+            authorized = false
+            currentPendingAuth = null
+            textQueueProof = null
+            val old = session
+            session = null
+            old
+        }
         pushJob?.cancel()
         pushJob = null
-        session?.let { retire(it) }
-        session = null
+        previous?.let { retire(it) }
     }
 
     /** Отключённые, но ещё не освобождённые сессии: держим ссылку, пока их не закроем. */
@@ -303,12 +360,24 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
         retired.add(s)
         scope.launch {
             delay(30_000L)
+            while (isSessionPinned(s)) delay(100L)
             retired.remove(s)
             try {
                 s.close()
             } catch (ignored: Throwable) {
             }
         }
+    }
+
+    private fun isSessionPinned(value: Session): Boolean = synchronized(authAdmissionLock) { (sessionPins[value] ?: 0) > 0 }
+
+    private fun pinSessionLocked(value: Session) {
+        sessionPins[value] = (sessionPins[value] ?: 0) + 1
+    }
+
+    private fun unpinSession(value: Session) = synchronized(authAdmissionLock) {
+        val count = sessionPins[value] ?: return@synchronized
+        if (count <= 1) sessionPins.remove(value) else sessionPins[value] = count - 1
     }
 
     private fun dropSession() {
@@ -339,7 +408,7 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
      */
     private fun handshake(live: Session) {
         val answer = live.blocking.connect()
-        note("рукопожатие: $answer")
+        if (MaxLog.isDebuggable) note("рукопожатие: $answer")
         val handshake = JSONObject(answer)
         serverLocation = handshake.optString("location", "").ifEmpty { null }
         serverSeesVpn = if (handshake.has("isVpn")) handshake.optBoolean("isVpn") else null
@@ -402,6 +471,8 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
     }
 
     private fun rawRequest(opcode: Int, payload: JSONObject): String {
+        if (opcode == OP_AUTH_REQUEST || opcode == OP_AUTH || opcode == OP_AUTH_CHECK_PASSWORD || opcode == OP_AUTH_CONFIRM) requireAuthAdmission()
+        else requireOrdinaryAuthAvailable()
         val live = session ?: throw IllegalStateException("нет соединения с MAX")
         return live.blocking.requestJson(opcode, payload.toString())
     }
@@ -411,6 +482,8 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
      * она не в том состоянии, — переподключаемся, входим заново и повторяем один раз.
      */
     private fun request(opcode: Int, payload: JSONObject): String {
+        if (opcode == OP_AUTH_REQUEST || opcode == OP_AUTH || opcode == OP_AUTH_CHECK_PASSWORD || opcode == OP_AUTH_CONFIRM) requireAuthAdmission()
+        else requireOrdinaryAuthAvailable()
         ensureOnline()
         return try {
             rawRequest(opcode, payload)
@@ -421,6 +494,134 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
             ensureOnline()
             rawRequest(opcode, payload)
         }
+    }
+
+    private fun requireAuthAdmission() {
+        synchronized(authAdmissionLock) {
+            check(!authRetirementPending) { "Выполняется выход из MAX" }
+        }
+        val phase = MaxAuthRuntime.cachedView()?.phase
+        check(phase != MaxAuthOwnershipPhase.BLOCKED && phase != MaxAuthOwnershipPhase.RETIREMENT_REQUIRED) {
+            "Данные входа MAX требуют восстановления"
+        }
+    }
+
+    private fun blockedAuthView() = MaxAuthOwnershipView(
+        MaxAuthOwnershipPhase.BLOCKED, null, null, accountEpoch, false, false
+    )
+
+    private fun ensureAuthRuntime() {
+        if (authRuntimeInitialized) return
+        val capturedEpoch = accountEpoch
+        MaxAuthRuntime.serialized { owner ->
+            val prepared = MaxAuthRuntime.preparePublication(owner)
+            synchronized(authAdmissionLock) {
+                if (!authRuntimeInitialized && !authRetirementPending && accountEpoch == capturedEpoch) {
+                    MaxAuthRuntime.publish(prepared)
+                    authRuntimeInitialized = true
+                }
+            }
+        }
+    }
+
+    private fun requireSignedOutForExplicitAuth() {
+        ensureAuthRuntime()
+        val phase = MaxAuthRuntime.serialized { it.view().phase }
+        check(phase == MaxAuthOwnershipPhase.SIGNED_OUT) {
+            "Сначала завершите выход из текущего аккаунта MAX"
+        }
+    }
+
+    private fun requireOrdinaryAuthAvailable() {
+        requireAuthAdmission()
+        val phase = MaxAuthRuntime.cachedView()?.phase
+        check(phase != MaxAuthOwnershipPhase.BLOCKED && phase != MaxAuthOwnershipPhase.RETIREMENT_REQUIRED) {
+            "Данные входа MAX требуют восстановления"
+        }
+    }
+
+    private fun captureAuthAttempt(): PendingAuth {
+        val live = session ?: throw staleAuthAttempt()
+        val generation = physicalGeneration
+        val epoch = accountEpoch
+        return MaxAuthRuntime.serialized { owner ->
+            synchronized(authAdmissionLock) {
+                if (session !== live || physicalGeneration != generation || generation <= 0 ||
+                    accountEpoch != epoch || authRetirementPending || owner.current() != MaxAuthSnapshot.SignedOut
+                ) throw staleAuthAttempt()
+                val ticket = owner.beginAuthentication(generation)
+                PendingAuth(AuthAttempt(live, generation, epoch, ticket)).also { currentPendingAuth = it }
+            }
+        }
+    }
+
+    private data class AuthAttempt(val session: Session, val physicalGeneration: Long, val epoch: Long, val ticket: Long)
+    private data class AuthReply(val pending: PendingAuth, val raw: String)
+    private data class LoginCommit(val accepted: Boolean, val stale: Boolean, val publication: MaxAuthRuntime.Publication?)
+    private data class PendingAuth(
+        val attempt: AuthAttempt,
+        val tempToken: String? = null,
+        val trackId: String? = null,
+        val registerToken: String? = null,
+    )
+
+    private fun supersedeAuthAttempt(pending: PendingAuth): PendingAuth {
+        val attempt = pending.attempt
+        return MaxAuthRuntime.serialized { owner ->
+            synchronized(authAdmissionLock) {
+                checkPendingAuthLocked(pending)
+                if (!owner.accepts(attempt.ticket, attempt.physicalGeneration)) throw staleAuthAttempt()
+                val ticket = owner.beginSession(attempt.physicalGeneration)
+                pending.copy(attempt = attempt.copy(ticket = ticket)).also { currentPendingAuth = it }
+            }
+        }
+    }
+
+    private fun checkPendingAuthLocked(pending: PendingAuth) {
+        val attempt = pending.attempt
+        if (currentPendingAuth !== pending || session !== attempt.session ||
+            physicalGeneration != attempt.physicalGeneration || accountEpoch != attempt.epoch ||
+            authRetirementPending
+        ) throw staleAuthAttempt()
+    }
+
+    private fun checkCurrentAuthAttempt(pending: PendingAuth) {
+        MaxAuthRuntime.serialized { owner ->
+            synchronized(authAdmissionLock) {
+                checkPendingAuthLocked(pending)
+                val attempt = pending.attempt
+                if (!owner.accepts(attempt.ticket, attempt.physicalGeneration)) throw staleAuthAttempt()
+            }
+        }
+    }
+
+    private fun capturedAuthRequest(pending: PendingAuth, opcode: Int, payload: JSONObject): AuthReply {
+        requireAuthAdmission()
+        val rpc = supersedeAuthAttempt(pending)
+        val attempt = rpc.attempt
+        checkCurrentAuthAttempt(rpc)
+        val raw = attempt.session.blocking.requestJson(opcode, payload.toString())
+        checkCurrentAuthAttempt(rpc)
+        val updated = if (opcode == OP_AUTH_REQUEST) {
+            val token = JSONObject(raw).optString("token", "").ifEmpty { null }
+            updatePendingAuth(rpc) { it.copy(tempToken = token) }
+        } else {
+            rpc
+        }
+        return AuthReply(updated, raw)
+    }
+
+    private fun isCurrentAuthAttempt(pending: PendingAuth): Boolean = try { checkCurrentAuthAttempt(pending); true } catch (_: Throwable) { false }
+
+    private fun staleAuthAttempt() = IllegalStateException("Сессия входа устарела")
+
+    private fun updatePendingAuth(expected: PendingAuth, transform: (PendingAuth) -> PendingAuth): PendingAuth = synchronized(authAdmissionLock) {
+        checkPendingAuthLocked(expected)
+        transform(expected).also { currentPendingAuth = it }
+    }
+
+    private fun clearPendingAuth(expected: PendingAuth) = synchronized(authAdmissionLock) {
+        if (currentPendingAuth === expected) currentPendingAuth = null
     }
 
     private fun isSessionProblem(e: Throwable): Boolean {
@@ -455,15 +656,29 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
      * один раз за процесс; свежий вход потом заменит всё серверными данными.
      */
     fun restoreFromCache() {
-        if (restored || MaxStore.token == null) return
-        restored = true
+        ensureAuthRuntime()
+        val namespace = MaxAuthRuntime.namespace ?: return
+        val epoch = accountEpoch
+        val shouldRestore = synchronized(authAdmissionLock) { !authRetirementPending && !restored && MaxStore.token != null }
+        if (!shouldRestore) return
+        val cache = MaxCache.capture(namespace) ?: return
         try {
-            MaxContacts.putAll(MaxContact.parseList(MaxCache.loadPeople()))
-            val book = MaxContact.parseList(MaxCache.loadBook())
-            MaxContacts.putAll(book)
-            if (contacts.isEmpty()) contacts = book.filter { it.id != MaxStore.accountId }.sortedBy { it.name.lowercase() }
-            if (chats.isEmpty()) chats = MaxChat.parseList(MaxCache.loadChats())
-            if (chats.isNotEmpty()) {
+            val people = MaxContact.parseList(cache.loadPeople())
+            val book = MaxContact.parseList(cache.loadBook())
+            val cachedChats = MaxChat.parseList(cache.loadChats())
+            val applied = synchronized(authAdmissionLock) {
+                if (authRetirementPending || accountEpoch != epoch || MaxAuthRuntime.namespace != namespace) {
+                    false
+                } else {
+                    restored = true
+                    MaxContacts.putAll(people)
+                    MaxContacts.putAll(book)
+                    if (contacts.isEmpty()) contacts = book.filter { it.id != MaxStore.accountId }.sortedBy { it.name.lowercase() }
+                    if (chats.isEmpty()) chats = cachedChats
+                    true
+                }
+            }
+            if (applied && chats.isNotEmpty()) {
                 chatsChanged()
                 forEachListener { it.onContactsChanged() }
             }
@@ -474,7 +689,8 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
 
     /** Первая страница истории из кеша: экран показывает её, пока грузится свежая. */
     fun cachedHistory(chatId: Long): List<MaxMessage> = try {
-        MaxMessage.parseList(MaxCache.loadHistory(chatId))
+        ensureAuthRuntime()
+        MaxMessage.parseList(MaxCache.capture(MaxAuthRuntime.namespace)?.loadHistory(chatId))
     } catch (e: Throwable) {
         emptyList()
     }
@@ -486,6 +702,7 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
     fun start(onDone: (Throwable?) -> Unit) {
         io {
             try {
+                ensureAuthRuntime()
                 ensureOnline()
                 onDone(null)
             } catch (e: Throwable) {
@@ -499,7 +716,10 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
     fun requestCode(phone: String, onResult: (String?, Throwable?) -> Unit) {
         scope.launch {
             try {
+                ensureAuthRuntime()
+                requireSignedOutForExplicitAuth()
                 ensureOnline()
+                val pending = captureAuthAttempt()
                 // Отпечаток обязателен: без него сервер отвечает успехом, но кода не шлёт.
                 val mode = fingerprint()
                     ?: throw IllegalStateException("не удалось подтвердить клиент")
@@ -508,13 +728,16 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
                     .put("type", "START_AUTH")
                     .put("language", "ru")
                     .put("mode", mode)
-                val raw = request(OP_AUTH_REQUEST, payload)
-                note("запрос кода: $raw")
+                val reply = capturedAuthRequest(pending, OP_AUTH_REQUEST, payload)
+                val attempt = reply.pending.attempt
+                val raw = reply.raw
+                if (MaxLog.isDebuggable) note("запрос кода: $raw")
                 val answer = JSONObject(raw)
                 val token = answer.optString("token", "")
                 if (token.isEmpty()) {
                     onResult(null, IllegalStateException("сервер не вернул токен"))
                 } else {
+                    if (!isCurrentAuthAttempt(reply.pending)) throw staleAuthAttempt()
                     onResult(token, null)
                 }
             } catch (e: Throwable) {
@@ -526,21 +749,28 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
 
     /**
      * Проверка кода. При успехе сохраняет постоянный токен и выполняет вход.
-     * Регистрация нового аккаунта не поддерживается: для неё сервер отдаёт REGISTER.
+     * REGISTER переводит форму на завершение регистрации нового аккаунта.
      */
     fun verifyCode(code: String, tempToken: String, onResult: (Throwable?) -> Unit) {
+        val submitted = currentPendingAuth
         scope.launch {
             try {
+                requireSignedOutForExplicitAuth()
+                var pending = submitted ?: throw staleAuthAttempt()
+                check(pending.tempToken == tempToken) { "Токен проверки кода не соответствует запросу" }
                 val payload = JSONObject()
                     .put("token", tempToken)
                     .put("verifyCode", code)
                     .put("authTokenType", "CHECK_CODE")
-                val raw = request(OP_AUTH, payload)
-                val answer = JSONObject(raw)
+                val reply = capturedAuthRequest(pending, OP_AUTH, payload)
+                pending = reply.pending
+                val answer = JSONObject(reply.raw)
+                if (!isCurrentAuthAttempt(pending)) throw staleAuthAttempt()
                 // Только имена полей: в ответе может быть постоянный токен, а панель
                 // диагностики видна на экране и попадает на скриншоты.
                 note("проверка кода, поля: " + answer.keys().asSequence().joinToString(", "))
                 // Порядок как у Komet: сначала облачный пароль, потом регистрация, потом вход.
+                if (!isCurrentAuthAttempt(pending)) throw staleAuthAttempt()
                 val challenge = answer.optJSONObject("passwordChallenge")
                 if (challenge != null) {
                     val trackId = challenge.optString("trackId", "")
@@ -548,7 +778,8 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
                         onResult(IllegalStateException("сервер просит пароль, но не прислал trackId"))
                         return@launch
                     }
-                    pendingTrackId = trackId
+                    pending = updatePendingAuth(pending) { it.copy(trackId = trackId, registerToken = null) }
+                    if (!isCurrentAuthAttempt(pending)) throw staleAuthAttempt()
                     onResult(PasswordRequired(challenge.optString("hint", "").ifEmpty { null }))
                     return@launch
                 }
@@ -559,17 +790,15 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
                     // её надо завершить, прислав имя (см. completeRegistration).
                     val registerToken = attrs?.optJSONObject("REGISTER")?.optString("token", "")
                     if (!registerToken.isNullOrEmpty()) {
-                        pendingRegisterToken = registerToken
+                        pending = updatePendingAuth(pending) { it.copy(registerToken = registerToken, trackId = null) }
+                        if (!isCurrentAuthAttempt(pending)) throw staleAuthAttempt()
                         onResult(RegistrationRequired())
                     } else {
                         onResult(IllegalStateException("сервер не вернул токен входа"))
                     }
                     return@launch
                 }
-                pendingRegisterToken = null
-                MaxStore.token = loginToken
-                extractAccountId(answer)?.let { MaxStore.accountId = it }
-                synchronized(connectLock) { loginRaw(loginToken) }
+                if (!completePendingLogin(pending, loginToken)) throw staleAuthAttempt()
                 onResult(null)
             } catch (e: Throwable) {
                 MaxLog.e("verifyCode failed", e)
@@ -578,41 +807,28 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
         }
     }
 
-    /** trackId облачного пароля: живёт между вводом кода и вводом пароля. */
-    @Volatile
-    private var pendingTrackId: String? = null
-
-    /**
-     * Вход с облачным паролем (двухфакторный). После кода сервер вместо токена входа
-     * присылает passwordChallenge с trackId; пароль уходит опкодом 115, в ответ приходит
-     * обычный токен входа. Схема сверена с Komet (AccountModule.checkPassword).
-     */
     fun checkPassword(password: String, onResult: (Throwable?) -> Unit) {
-        val trackId = pendingTrackId
-        if (trackId == null) {
-            onResult(IllegalStateException("сессия входа устарела, запросите код заново"))
-            return
-        }
+        val submitted = currentPendingAuth
         scope.launch {
             try {
-                val payload = JSONObject()
-                    .put("trackId", trackId)
-                    .put("password", password)
-                val answer = JSONObject(request(OP_AUTH_CHECK_PASSWORD, payload))
+                requireSignedOutForExplicitAuth()
+                val pending = submitted ?: throw staleAuthAttempt()
+                val trackId = pending.trackId ?: throw staleAuthAttempt()
+                val payload = JSONObject().put("trackId", trackId).put("password", password)
+                val reply = capturedAuthRequest(pending, OP_AUTH_CHECK_PASSWORD, payload)
+                val answer = JSONObject(reply.raw)
                 if (answer.has("error") && !answer.isNull("error")) {
+                    if (!isCurrentAuthAttempt(reply.pending)) throw staleAuthAttempt()
                     onResult(WrongPassword())
                     return@launch
                 }
                 val loginToken = answer.optJSONObject("tokenAttrs")
                     ?.optJSONObject("LOGIN")?.optString("token", "")
                 if (loginToken.isNullOrEmpty()) {
-                    onResult(IllegalStateException("сервер не вернул токен входа"))
-                    return@launch
+                    updatePendingAuth(reply.pending) { it.copy(trackId = null) }
+                    throw IllegalStateException("Сервер не вернул токен входа")
                 }
-                pendingTrackId = null
-                MaxStore.token = loginToken
-                extractAccountId(answer)?.let { MaxStore.accountId = it }
-                synchronized(connectLock) { loginRaw(loginToken) }
+                if (!completePendingLogin(reply.pending, loginToken)) throw staleAuthAttempt()
                 onResult(null)
             } catch (e: Throwable) {
                 MaxLog.e("checkPassword failed", e)
@@ -621,7 +837,17 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
         }
     }
 
-    /** Номер аккаунта из ответа: profile.contact.id, иначе profile.id — как у Komet. */
+    private fun completePendingLogin(pending: PendingAuth, token: String): Boolean {
+        val attempt = pending.attempt
+        synchronized(connectLock) {
+            checkCurrentAuthAttempt(pending)
+            loginRaw(token, attempt.session, attempt.physicalGeneration, attempt.ticket, true,
+                explicit = true, capturedEpoch = attempt.epoch)
+        }
+        clearPendingAuth(pending)
+        return isCurrentLogin(attempt.session, attempt.physicalGeneration, attempt.epoch)
+    }
+
     private fun extractAccountId(answer: JSONObject): Long? {
         val profile = answer.optJSONObject("profile") ?: return null
         val contactId = profile.optJSONObject("contact")?.optLong("id", 0L) ?: 0L
@@ -630,40 +856,32 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
         return if (profileId != 0L) profileId else null
     }
 
-    /** Токен регистрации, если номер оказался новым. Живёт до завершения регистрации. */
-    @Volatile
-    private var pendingRegisterToken: String? = null
-
     val needsRegistration: Boolean
-        get() = pendingRegisterToken != null
+        get() = !authRetirementPending && currentPendingAuth?.registerToken != null
 
     /**
      * Завершение регистрации нового номера: сервер ждёт имя, фамилия необязательна.
      * После успеха сразу выполняется вход.
      */
     fun completeRegistration(firstName: String, lastName: String, onResult: (Throwable?) -> Unit) {
-        val token = pendingRegisterToken
-        if (token == null) {
-            onResult(IllegalStateException("нет токена регистрации"))
-            return
-        }
+        val submitted = currentPendingAuth
         scope.launch {
             try {
+                requireSignedOutForExplicitAuth()
+                val pending = submitted ?: throw staleAuthAttempt()
+                val token = pending.registerToken ?: throw staleAuthAttempt()
                 val payload = JSONObject()
                     .put("token", token)
                     .put("tokenType", "REGISTER")
                     .put("firstName", firstName)
                 if (lastName.isNotEmpty()) payload.put("lastName", lastName)
-                val answer = JSONObject(request(OP_AUTH_CONFIRM, payload))
+                val reply = capturedAuthRequest(pending, OP_AUTH_CONFIRM, payload)
+                val answer = JSONObject(reply.raw)
                 val profile = answer.optJSONObject("profile")
                     ?: throw IllegalStateException("сервер не вернул профиль")
                 val accountId = profile.optJSONObject("contact")?.optLong("id", 0L) ?: 0L
                 if (accountId == 0L) throw IllegalStateException("сервер не вернул номер аккаунта")
-                MaxStore.accountId = accountId
-                // Токен регистрации после подтверждения становится рабочим токеном входа.
-                MaxStore.token = token
-                pendingRegisterToken = null
-                synchronized(connectLock) { loginRaw(token) }
+                if (!completePendingLogin(reply.pending, token)) throw staleAuthAttempt()
                 onResult(null)
             } catch (e: Throwable) {
                 MaxLog.e("completeRegistration failed", e)
@@ -672,19 +890,126 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
         }
     }
 
+    /** Completion is explicit so callers never present a failed local retirement as success. */
+    fun readAuthState(onResult: (MaxAuthOwnershipView) -> Unit) {
+        MaxAuthRuntime.submit(onFailure = { io { onResult(blockedAuthView()) } }) { owner ->
+            val publication = MaxAuthRuntime.preparePublication(owner)
+            val capturedEpoch = accountEpoch
+            var resultView: MaxAuthOwnershipView
+            synchronized(authAdmissionLock) {
+                if (!authRetirementPending && accountEpoch == capturedEpoch) {
+                    MaxAuthRuntime.publish(publication)
+                    resultView = publication.view ?: blockedAuthView()
+                } else {
+                    resultView = MaxAuthRuntime.cachedView() ?: blockedAuthView()
+                }
+            }
+            io { onResult(resultView) }
+        }
+    }
+
+    fun finishAuthRetirement(onResult: (Throwable?) -> Unit) {
+        var retiredOutbox: MaxOutboxRuntime? = null
+        synchronized(authAdmissionLock) {
+            if (!authRetirementPending) {
+                retiringNamespace = MaxAuthRuntime.namespace
+                authRetirementPending = true
+                accountEpoch++
+                authorized = false
+                currentPendingAuth = null
+                subscribedChat = null
+                textQueueProof = null
+                retiredOutbox = textOutboxRuntime
+                textOutboxRuntime = null
+                textOutboxIdentity = null
+                textOutboxRuntimeDirectory = null
+                MaxAuthRuntime.closePublishedAdmission()
+            }
+            retirementCallbacks.add(onResult)
+            if (!retirementWorkerQueued) {
+                retirementWorkerQueued = true
+                MaxAuthRuntime.submit(onFailure = { error ->
+                    synchronized(authAdmissionLock) {
+                        retirementWorkerQueued = false
+                        finishRetirementCallbacksLocked(error)
+                    }
+                }) { owner ->
+                    val saved = owner.completeRetirement()
+                    synchronized(authAdmissionLock) {
+                        if (saved) {
+                            MaxAuthRuntime.publish(MaxAuthRuntime.Publication(
+                                MaxAuthSnapshot.SignedOut,
+                                MaxAuthOwnershipView(MaxAuthOwnershipPhase.RETIREMENT_REQUIRED, null, null, accountEpoch, false, false)
+                            ))
+                        }
+                    }
+                    if (!saved) {
+                        synchronized(authAdmissionLock) {
+                            retirementWorkerQueued = false
+                            finishRetirementCallbacksLocked(IllegalStateException("Не удалось сохранить выход"))
+                        }
+                    } else {
+                        io {
+                            try {
+                                clearLoggedOutState(retiringNamespace)
+                                synchronized(authAdmissionLock) {
+                                    MaxAuthRuntime.publish(MaxAuthRuntime.Publication(MaxAuthSnapshot.SignedOut,
+                                        MaxAuthOwnershipView(MaxAuthOwnershipPhase.SIGNED_OUT, null, null, accountEpoch, false, false)))
+                                    authRetirementPending = false
+                                    retirementWorkerQueued = false
+                                    retiringNamespace = null
+                                    finishRetirementCallbacksLocked(null)
+                                }
+                            } catch (e: Throwable) {
+                                MaxLog.e("logout cleanup failed", e)
+                                synchronized(authAdmissionLock) {
+                                    retirementWorkerQueued = false
+                                    finishRetirementCallbacksLocked(IllegalStateException("Не удалось завершить очистку выхода"))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        retiredOutbox?.close()
+    }
+
+    private fun detachRetirementCallbacksLocked(): List<(Throwable?) -> Unit> =
+        retirementCallbacks.toList().also { retirementCallbacks.clear() }
+
+    private fun finishRetirementCallbacksLocked(error: Throwable?) {
+        val callbacks = detachRetirementCallbacksLocked()
+        io { callbacks.forEach { callback -> try { callback(error) } catch (e: Throwable) { MaxLog.e("logout callback failed", e) } } }
+    }
+
+    fun logout(onResult: (Throwable?) -> Unit) {
+        finishAuthRetirement(onResult)
+    }
+
     fun logout() {
-        privacyConfig = null
-        securityTracks.clear()
-        pendingRegisterToken = null
-        pendingTrackId = null
-        MaxStore.clear()
-        MaxCache.clear()
-        MaxContacts.clear()
-        MaxPresence.clear()
-        MaxStoriesStore.clear()
-        folders = emptyList()
-        chats = emptyList()
-        contacts = emptyList()
+        finishAuthRetirement { }
+    }
+
+    private fun clearLoggedOutState(namespace: String?) {
+        if (!namespace.isNullOrBlank()) MaxCache.retire(namespace)
+        MaxImages.clearDisk()
+        synchronized(authAdmissionLock) {
+            accountEpoch++
+            authorized = false
+            currentPendingAuth = null
+            subscribedChat = null
+            textQueueProof = null
+            privacyConfig = null
+            securityTracks.clear()
+            restored = false
+            MaxContacts.clear()
+            MaxPresence.clear()
+            MaxStoriesStore.clear()
+            folders = emptyList()
+            chats = emptyList()
+            contacts = emptyList()
+        }
         livenessJob?.cancel()
         livenessJob = null
         dropSession()
@@ -696,44 +1021,119 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
      * и их присутствие. Адресную книгу и недостающие имена дозапрашиваем следом.
      * Звать под [connectLock].
      */
-    private fun loginRaw(token: String) {
+    private fun loginRaw(token: String, live: Session, generation: Long, ticket: Long, interactive: Boolean, explicit: Boolean = false, capturedEpoch: Long = accountEpoch) {
+        val epoch = capturedEpoch
+        check(!authRetirementPending && accountEpoch == epoch && session === live && physicalGeneration == generation) { "Сессия входа устарела" }
         val payload = JSONObject()
             .put("token", token)
-            .put("interactive", true)
+            .put("interactive", interactive)
             .put("presenceSync", -1)
             .put("chatsSync", -1)
             // Как у Komet: бинарное поле 0x0b 0x32, ядро понимает {"$bin": base64}.
             .put("exp", JSONObject().put("chatsCountGroups", JSONObject().put("\$bin", "CzI=")))
         fingerprint()?.let { payload.put("chatCacheFingerprint", it) }
-        val answer = JSONObject(rawRequest(OP_LOGIN, payload))
-        authorized = true
-        privacyConfig = answer.optJSONObject("config")?.optJSONObject("user")?.let { JSONObject(it.toString()) }
-        answer.optString("token", "").takeIf { it.isNotEmpty() }?.let { MaxStore.token = it }
-        extractAccountId(answer)?.let { MaxStore.accountId = it }
-        answer.optJSONObject("profile")?.let { profile ->
-            MaxContact.parse(profile.optJSONObject("contact") ?: profile)?.let { MaxContacts.put(it) }
+        MaxAuthRuntime.serialized { owner ->
+            synchronized(authAdmissionLock) {
+                if (authRetirementPending || accountEpoch != epoch || session !== live ||
+                    physicalGeneration != generation || !owner.accepts(ticket, generation)
+                ) throw staleAuthAttempt()
+            }
         }
-        MaxContacts.putAll(MaxContact.parseList(answer.optJSONArray("contacts")))
-        MaxPresence.putAll(answer.optJSONObject("presence"))
+        val answer = JSONObject(live.blocking.requestJson(OP_LOGIN, payload.toString()))
+        check(session === live && physicalGeneration == generation && accountEpoch == epoch) { "Сессия входа устарела" }
+        val serverAccountId = extractAccountId(answer) ?: throw IllegalStateException("сервер не подтвердил ID аккаунта")
+        val rotatedToken = answer.optString("token", "").ifEmpty { token }
+        val prepared = MaxAuthRuntime.serialized { owner ->
+            if (accountEpoch != epoch || session !== live || physicalGeneration != generation || authRetirementPending ||
+                !owner.accepts(ticket, generation)
+            ) return@serialized LoginCommit(false, true, null)
+            val ok = when {
+                explicit -> owner.confirmLogin(ticket, generation, serverAccountId, rotatedToken)
+                owner.current() is MaxAuthSnapshot.MigratedToken -> owner.confirmMigration(ticket, generation, serverAccountId, rotatedToken)
+                else -> owner.confirmReconnect(ticket, generation, serverAccountId, rotatedToken)
+            }
+            val publication = MaxAuthRuntime.preparePublication(owner)
+            var stale = false
+            synchronized(authAdmissionLock) {
+                if (authRetirementPending || accountEpoch != epoch || session !== live || physicalGeneration != generation) {
+                    stale = true
+                } else if (ok) {
+                    MaxAuthRuntime.publish(publication)
+                    authorized = true
+                    textQueueProof = TextQueueProof(live, generation, epoch, ticket)
+                } else if (publication.view?.phase == MaxAuthOwnershipPhase.BLOCKED) {
+                    MaxAuthRuntime.publish(publication)
+                    authorized = false
+                    textQueueProof = null
+                }
+            }
+            LoginCommit(ok, stale, publication)
+        }
+        if (prepared.stale) throw staleAuthAttempt()
+        if (!prepared.accepted) {
+            throw IllegalStateException("Не удалось подтвердить вход MAX или сессия устарела")
+        }
+        val parsedPrivacyConfig = answer.optJSONObject("config")?.optJSONObject("user")?.let { JSONObject(it.toString()) }
+        val parsedProfile = answer.optJSONObject("profile")?.let { profile ->
+            MaxContact.parse(profile.optJSONObject("contact") ?: profile)
+        }
+        val parsedContacts = MaxContact.parseList(answer.optJSONArray("contacts"))
+        val parsedPresence = ArrayList<Pair<Long, JSONObject>>()
+        answer.optJSONObject("presence")?.let { presence ->
+            presence.keys().forEach { key ->
+                val id = key.toLongOrNull() ?: return@forEach
+                val value = presence.optJSONObject(key) ?: return@forEach
+                parsedPresence.add(id to JSONObject(value.toString()))
+            }
+        }
+        val parsedChats = MaxChat.parseList(answer.optJSONArray("chats"))
+        val parsedMutes = HashMap<Long, Long>()
         answer.optJSONObject("config")?.optJSONObject("chats")?.let { cfg ->
             cfg.keys().forEach { k ->
                 val id = k.toLongOrNull() ?: return@forEach
-                mutes[id] = cfg.optJSONObject(k)?.optLong("dontDisturbUntil", 0L) ?: 0L
+                parsedMutes[id] = cfg.optJSONObject(k)?.optLong("dontDisturbUntil", 0L) ?: 0L
             }
         }
-        chats = MaxChat.parseList(answer.optJSONArray("chats"))
-        MaxCache.saveChats(answer.optJSONArray("chats"))
-        MaxCache.savePeople(answer.optJSONArray("contacts"))
+        val applied = synchronized(authAdmissionLock) {
+            if (authRetirementPending || !authorized || session !== live || physicalGeneration != generation || accountEpoch != epoch) {
+                false
+            } else {
+                privacyConfig = parsedPrivacyConfig
+                parsedProfile?.let(MaxContacts::put)
+                MaxContacts.putAll(parsedContacts)
+                parsedPresence.forEach { (id, value) -> MaxPresence.put(id, value) }
+                mutes.putAll(parsedMutes)
+                chats = parsedChats
+                true
+            }
+        }
+        if (!applied) return
+        val cache = MaxCache.capture(prepared.publication?.snapshot.let { (it as? MaxAuthSnapshot.Active)?.namespace })
+        cache?.saveChats(answer.optJSONArray("chats"))
+        cache?.savePeople(answer.optJSONArray("contacts"))
         MaxLog.i("вход выполнен, чатов: " + chats.size)
         chatsChanged()
-        resolveMissing(chats.map { it.peerId }.filter { it != 0L })
-        io { fetchContacts() }
-        loadStories()
-        loadFolders()
+        resolveMissing(parsedChats.map { it.peerId }.filter { it != 0L }, live, generation, epoch)
+        io { if (isCurrentLogin(live, generation, epoch)) fetchContacts(live, generation, epoch) }
+        loadStories(live, generation, epoch)
+        loadFolders(live, generation, epoch)
         // Новая сессия ничего не знает о подписке — повторяем для открытой переписки.
-        subscribedChat?.let { id -> io { sendSubscribe(id, true) } }
-        forEachListener { it.onSessionReady() }
+        subscribedChat?.let { id -> io { sendSubscribe(id, true, live, generation, epoch) } }
+        if (isCurrentLogin(live, generation, epoch)) forEachListener { it.onSessionReady() }
+        if (isCurrentLogin(live, generation, epoch) && MaxAuthRuntime.cachedView()?.queueEligible == true) {
+            try {
+                textOutboxWorker.execute {
+                    val runtime = textOutboxRuntime
+                    val identity = textOutboxIdentity
+                    if (runtime != null && identity?.epoch == epoch && identity.namespace == MaxAuthRuntime.namespace &&
+                        identity.accountId == MaxAuthRuntime.accountId) runCatching { drainTextOutbox(runtime) }
+                }
+            } catch (_: Throwable) { }
+        }
     }
+
+    private fun isCurrentLogin(live: Session, generation: Long, epoch: Long): Boolean =
+        !authRetirementPending && authorized && session === live && physicalGeneration == generation && accountEpoch == epoch
 
     /** Переписка, на обновления которой подписаны (опкод 75). */
     @Volatile
@@ -744,14 +1144,24 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
      * (ChatController при открытии, отписка при закрытии). Без неё сервер не шлёт пуши
      * реакций (155) — они появлялись только после повторного входа в чат.
      */
-    fun subscribeChat(chatId: Long, subscribe: Boolean) {
-        if (subscribe) subscribedChat = chatId else if (subscribedChat == chatId) subscribedChat = null
-        io { sendSubscribe(chatId, subscribe) }
+    fun subscribeChat(chatId: Long, subscribe: Boolean, expectedEpoch: Long = accountEpoch) {
+        val captured = synchronized(authAdmissionLock) {
+            if (authRetirementPending || accountEpoch != expectedEpoch) return
+            if (subscribe) subscribedChat = chatId else if (subscribedChat == chatId) subscribedChat = null
+            Triple(session ?: return, physicalGeneration, accountEpoch)
+        }
+        val (live, generation, epoch) = captured
+        io { sendSubscribe(chatId, subscribe, live, generation, epoch) }
     }
 
-    private fun sendSubscribe(chatId: Long, subscribe: Boolean) {
+    private fun sendSubscribe(chatId: Long, subscribe: Boolean, live: Session? = null, generation: Long = physicalGeneration, epoch: Long = accountEpoch) {
         try {
-            request(OP_CHAT_SUBSCRIBE, JSONObject().put("chatId", chatId).put("subscribe", subscribe))
+            val payload = JSONObject().put("chatId", chatId).put("subscribe", subscribe)
+            if (live != null) {
+                if (!isCurrentLogin(live, generation, epoch)) return
+                live.blocking.requestJson(OP_CHAT_SUBSCRIBE, payload.toString())
+                if (!isCurrentLogin(live, generation, epoch)) return
+            } else request(OP_CHAT_SUBSCRIBE, payload)
         } catch (e: Throwable) {
             MaxLog.e("подписка на чат не прошла", e)
         }
@@ -761,12 +1171,32 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
 
     /** Адресная книга: опкод 8, как у Komet (ContactsModule.syncFromServer). */
     private fun fetchContacts() {
-        val answer = JSONObject(request(OP_CONTACTS_GET, JSONObject().put("contactsSync", 0)))
+        val live = session ?: return
+        fetchContacts(live, physicalGeneration, accountEpoch)
+    }
+
+    private fun fetchContacts(live: Session, generation: Long, epoch: Long) {
+        val capturedSession = live
+        if (!isCurrentLogin(capturedSession, generation, epoch)) return
+        val namespace = MaxAuthRuntime.namespace
+        val cache = MaxCache.capture(namespace)
+        if (!isCurrentLogin(capturedSession, generation, epoch)) return
+        val answer = JSONObject(capturedSession.blocking.requestJson(OP_CONTACTS_GET, JSONObject().put("contactsSync", 0).toString()))
+        check(isCurrentLogin(capturedSession, generation, epoch)) { "Аккаунт MAX изменился" }
         val list = MaxContact.parseList(answer.optJSONArray("contacts"))
-        MaxContacts.putAll(list)
-        MaxPresence.putAll(answer.optJSONObject("presence"))
-        MaxCache.saveBook(answer.optJSONArray("contacts"))
-        contacts = list.filter { it.id != MaxStore.accountId }.sortedBy { it.name.lowercase() }
+        val presence = answer.optJSONObject("presence")?.let { JSONObject(it.toString()) }
+        val applied = synchronized(authAdmissionLock) {
+            if (authRetirementPending || !authorized || session !== capturedSession || physicalGeneration != generation || accountEpoch != epoch) {
+                false
+            } else {
+                MaxContacts.putAll(list)
+                MaxPresence.putAll(presence)
+                contacts = list.filter { it.id != MaxStore.accountId }.sortedBy { it.name.lowercase() }
+                true
+            }
+        }
+        if (!applied) return
+        cache?.saveBook(answer.optJSONArray("contacts"))
         forEachListener { it.onContactsChanged() }
         chatsChanged()
     }
@@ -787,15 +1217,32 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
      * Дозапрос людей, которых ещё не знаем (собеседники диалогов, авторы в группах):
      * опкод 32 с contactIds. Без него у диалогов не было бы имён.
      */
-    fun resolveMissing(ids: Collection<Long>) {
+    fun resolveMissing(ids: Collection<Long>) = resolveMissing(ids, null, physicalGeneration, accountEpoch)
+
+    private fun resolveMissing(ids: Collection<Long>, loginSession: Session?, generation: Long, epoch: Long) {
+        val capturedSession = loginSession
         val missing = ids.filter { it != 0L && !MaxContacts.has(it) }.distinct()
         if (missing.isEmpty()) return
         io {
             missing.chunked(100).forEach { part ->
+                if (capturedSession != null && !isCurrentLogin(capturedSession, generation, epoch)) return@io
                 val payload = JSONObject().put("contactIds", JSONArray(part))
-                val answer = JSONObject(request(OP_CONTACT_INFO, payload))
-                MaxContacts.putAll(MaxContact.parseList(answer.optJSONArray("contacts")))
+                val raw = if (capturedSession != null) {
+                    capturedSession.blocking.requestJson(OP_CONTACT_INFO, payload.toString())
+                } else request(OP_CONTACT_INFO, payload)
+                val answer = JSONObject(raw)
+                val parsed = MaxContact.parseList(answer.optJSONArray("contacts"))
+                if (capturedSession != null) {
+                    val applied = synchronized(authAdmissionLock) {
+                        if (authRetirementPending || !authorized || session !== capturedSession || physicalGeneration != generation || accountEpoch != epoch) false
+                        else { MaxContacts.putAll(parsed); true }
+                    }
+                    if (!applied) return@io
+                } else {
+                    MaxContacts.putAll(parsed)
+                }
             }
+            if (capturedSession != null && !isCurrentLogin(capturedSession, generation, epoch)) return@io
             chatsChanged()
             forEachListener { it.onContactsChanged() }
         }
@@ -1029,17 +1476,31 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
      * Сервер отдаёт сообщения до этого времени включительно, дубли отсекает экран.
      */
     fun loadHistory(chatId: Long, before: Long?, count: Int, onResult: (List<MaxMessage>?, Throwable?) -> Unit) {
+        val epoch = accountEpoch
         io {
             try {
+                val namespace = MaxAuthRuntime.namespace
+                val cache = MaxCache.capture(namespace)
+                val revision = cache?.historyRevision(chatId)
                 val payload = JSONObject()
                     .put("chatId", chatId)
                     .put("from", before ?: (System.currentTimeMillis() + 86_400_000L))
                     .put("forward", 0)
                     .put("backward", count)
                     .put("getMessages", true)
-                val answer = JSONObject(request(OP_CHAT_HISTORY, payload))
+                val proof = textQueueProof?.takeIf { it.epoch == epoch && isCurrentTextQueueProof(it) }
+                val answer = JSONObject(if (proof == null) request(OP_CHAT_HISTORY, payload)
+                    else requestOnce(OP_CHAT_HISTORY, payload, epoch, proof.session))
+                check(epoch == accountEpoch && !authRetirementPending) { "Аккаунт MAX изменился" }
+                if (cache != null && revision != null) {
+                    check(cache.acceptHistory(chatId, revision, if (before == null) answer.optJSONArray("messages") else null)) {
+                        "История изменилась во время загрузки"
+                    }
+                }
                 val list = MaxMessage.parseList(answer.optJSONArray("messages"))
-                if (before == null) MaxCache.saveHistory(chatId, answer.optJSONArray("messages"))
+                if (proof != null) list.forEach {
+                    correlateTextOutboxPush(chatId, it, proof.session, proof.physicalGeneration, epoch)
+                }
                 resolveMissing(list.flatMap { listOf(it.senderId, it.forwardSenderId, it.reply?.senderId ?: 0L) })
                 onResult(list, null)
             } catch (e: Throwable) {
@@ -1053,13 +1514,497 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
      * Отправка текста, при [replyTo] — ответом. [local] — уже показанное сообщение с тем
      * же cid; в ответ приходит подтверждённое сервером, экран заменяет им локальное.
      */
+    fun loadTextOutbox(chatId: Long, expectedEpoch: Long, onResult: (TextOutboxView?, Throwable?) -> Unit) {
+        submitTextOutbox(onResult) { complete ->
+            check(accountEpoch == expectedEpoch && !authRetirementPending) { "Аккаунт MAX изменился" }
+            val runtime = textOutboxRuntime(expectedEpoch, create = true)
+            val rows = runtime.snapshot().filter { it.key.chatId == chatId }
+            val recovery = MaxAuthRuntime.cachedView()?.phase == MaxAuthOwnershipPhase.RECOVERY_REQUIRED
+            complete(TextOutboxView(rows, recovery))
+            if (!recovery && MaxAuthRuntime.cachedView()?.queueEligible == true) runCatching { drainTextOutbox(runtime) }
+        }
+    }
+
+    fun enqueueText(
+        chatId: Long,
+        expectedEpoch: Long,
+        text: String,
+        elements: JSONArray,
+        replyId: Long?,
+        onResult: (MaxOutboxRecord?, Throwable?) -> Unit,
+    ) = enqueueTextIntent(chatId, expectedEpoch, MaxOutboxIntent(text, elements.toString(), replyId), onResult)
+
+    fun enqueueScheduledText(
+        chatId: Long,
+        expectedEpoch: Long,
+        text: String,
+        elements: JSONArray,
+        replyId: Long?,
+        scheduledAt: Long,
+        onResult: (MaxOutboxRecord?, Throwable?) -> Unit,
+    ) = enqueueTextIntent(chatId, expectedEpoch,
+        MaxOutboxIntent(text, elements.toString(), replyId, scheduledAt = scheduledAt), onResult)
+
+    private fun enqueueTextIntent(
+        chatId: Long,
+        expectedEpoch: Long,
+        intent: MaxOutboxIntent,
+        onResult: (MaxOutboxRecord?, Throwable?) -> Unit,
+    ) {
+        submitTextOutbox(onResult) { complete ->
+            check(accountEpoch == expectedEpoch && !authRetirementPending) { "Аккаунт MAX изменился" }
+            intent.scheduledAt?.let {
+                require(intent.text.isNotBlank() && it > System.currentTimeMillis()) { "Выберите время в будущем" }
+            }
+            val runtime = textOutboxRuntime(expectedEpoch, create = true)
+            armTextOutboxForNewSend(expectedEpoch)
+            val rows = runtime.snapshot()
+            val directory = textOutboxRuntimeDirectory ?: throw IllegalStateException("Outbox path unavailable")
+            val cid = MaxTextOutboxSupport.reserveCid(checkNotNull(directory.parentFile), rows, System.currentTimeMillis())
+            val row = runtime.enqueue(MaxOutboxKey(MaxAuthRuntime.accountId, chatId, cid), intent)
+            complete(row)
+            notifyTextOutboxChanged(chatId)
+            runCatching { drainTextOutbox(runtime) }
+        }
+    }
+
+    data class PickedMedia(
+        val kind: String,
+        val fileName: String?,
+        val durationMs: Long? = null,
+        val wave: ByteArray? = null,
+        val open: () -> java.io.InputStream,
+    )
+
+    @OptIn(ExperimentalStdlibApi::class)
+    fun enqueuePickedMedia(
+        chatId: Long,
+        expectedEpoch: Long,
+        items: List<PickedMedia>,
+        caption: String,
+        replyId: Long?,
+        onResult: (List<MaxOutboxRecord>?, Throwable?) -> Unit,
+    ) {
+        val selected = items.map { it.copy(wave = it.wave?.copyOf()) }
+        submitTextOutbox(onResult) { complete ->
+            require(selected.size in 1..10)
+            val runtime = textOutboxRuntime(expectedEpoch, create = true)
+            armTextOutboxForNewSend(expectedEpoch)
+            val directory = textOutboxRuntimeDirectory ?: error("Outbox path unavailable")
+            check(directory.name == runtime.namespace) { "Очередь принадлежит другому входу" }
+            val snapshots = MaxMediaSnapshots(File(directory, "media"))
+            sweepOutboxMedia(runtime, snapshots)
+            val retained = runtime.snapshot()
+            val additions = try {
+                selected.mapIndexed { index, item ->
+                    checkMediaOutboxOwner(runtime)
+                    if (item.kind == "AUDIO") {
+                        require(item.durationMs != null && item.durationMs > 0L && item.wave?.size == 80 &&
+                            item.wave.all { it.toInt() in 0..120 }) { "Некорректная запись голосового" }
+                    }
+                    val limit = when (item.kind) {
+                        "PHOTO", "VIDEO" -> 200L * 1024 * 1024
+                        "FILE", "AUDIO", "ROUND_VIDEO" -> 100L * 1024 * 1024
+                        else -> error("Неподдерживаемое вложение")
+                    }
+                    val name = item.fileName?.takeIf { it.isNotBlank() && it.length <= 255 &&
+                        it != "." && it != ".." && it.none { char -> char == '/' || char == '\\' || char.isISOControl() } }
+                    val staged = snapshots.stage(runtime.accountId, item.open(), limit)
+                    val cid = MaxTextOutboxSupport.reserveCid(checkNotNull(directory.parentFile), retained, System.currentTimeMillis())
+                    val attachment = MaxOutboxAttachment(item.kind, staged.ref, fileName = name,
+                        durationMs = item.durationMs, wave = item.wave?.toHexString())
+                    MaxOutboxKey(runtime.accountId, chatId, cid) to MaxOutboxIntent(
+                        text = if (index == 0) caption else "",
+                        replyId = if (index == 0) replyId else null,
+                        attachments = listOf(attachment),
+                    )
+                }
+            } catch (error: Throwable) {
+                runCatching { sweepOutboxMedia(runtime, snapshots) }
+                throw error
+            }
+            val records = try {
+                checkMediaOutboxOwner(runtime)
+                runtime.enqueueBatch(additions)
+            } catch (error: Throwable) {
+                // A poisoned journal cannot establish which files survived an uncertain commit.
+                runCatching { sweepOutboxMedia(runtime, snapshots) }
+                throw error
+            }
+            complete(records)
+            notifyTextOutboxChanged(chatId)
+            runCatching { drainTextOutbox(runtime) }
+        }
+    }
+
+    private fun checkMediaOutboxOwner(runtime: MaxOutboxRuntime) {
+        check(runtime === textOutboxRuntime && runtime.accountEpoch == accountEpoch &&
+            runtime.namespace == MaxAuthRuntime.namespace && runtime.accountId == MaxAuthRuntime.accountId &&
+            !authRetirementPending) { "Аккаунт MAX изменился" }
+    }
+
+    private fun sweepOutboxMedia(runtime: MaxOutboxRuntime, snapshots: MaxMediaSnapshots) {
+        val live = runtime.snapshot().asSequence().filter { it.status != MaxOutboxStatus.ACKNOWLEDGED }
+            .flatMap { it.intent.attachments.asSequence() }
+            .filter { it.kind in setOf("PHOTO", "VIDEO", "FILE", "AUDIO", "ROUND_VIDEO") }
+            .map { it.localRef }.toSet()
+        snapshots.sweep(runtime.accountId, live)
+    }
+
+    fun retryTextOutbox(chatId: Long, cid: Long, expectedEpoch: Long, onResult: (Throwable?) -> Unit) {
+        submitTextOutbox(onResult) { complete ->
+            check(accountEpoch == expectedEpoch && !authRetirementPending) { "Аккаунт MAX изменился" }
+            val runtime = textOutboxRuntime(expectedEpoch, create = true)
+            val row = runtime.snapshot().firstOrNull { it.key.chatId == chatId && it.key.cid == cid }
+                ?: throw IllegalStateException("Сообщение очереди не найдено")
+            check(row.status == MaxOutboxStatus.RETRYABLE) { "Результат отправки неизвестен; проверьте чат" }
+            check(row.intent.scheduledAt?.let { it > System.currentTimeMillis() } != false) { "Время отправки прошло" }
+            check(MaxAuthRuntime.cachedView()?.queueEligible == true && authorized && healthy(session)) {
+                "Подключитесь к аккаунту MAX перед повтором"
+            }
+            check(runtime.retryPreSend(row.key)) { "Это сообщение нельзя безопасно повторить" }
+            dispatchTextOutbox(runtime, row.key)
+            if (row.intent.attachments.isNotEmpty()) runCatching { sweepCurrentOutboxMedia(runtime) }
+            complete(null)
+            notifyTextOutboxChanged(chatId)
+        }
+    }
+
+    fun discardTextOutbox(chatId: Long, cid: Long, expectedEpoch: Long, onResult: (Throwable?) -> Unit) {
+        submitTextOutbox(onResult) { complete ->
+            check(accountEpoch == expectedEpoch && !authRetirementPending) { "Аккаунт MAX изменился" }
+            val runtime = textOutboxRuntime(expectedEpoch, create = true)
+            val key = MaxOutboxKey(MaxAuthRuntime.accountId, chatId, cid)
+            check(runtime.discard(key)) { "Сообщение уже отправляется или отсутствует" }
+            runCatching { sweepCurrentOutboxMedia(runtime) }
+            complete(null)
+            notifyTextOutboxChanged(chatId)
+        }
+    }
+
+    /** Called only by an explicit user action; the auth proof is captured before queuing work. */
+    fun recoverTextOutbox(expectedEpoch: Long, onResult: (Throwable?) -> Unit) {
+        val proof = synchronized(authAdmissionLock) {
+            textQueueProof?.takeIf {
+                it.epoch == expectedEpoch && it.epoch == accountEpoch && session === it.session &&
+                    physicalGeneration == it.physicalGeneration && authorized && !authRetirementPending
+            }
+        }
+        submitTextOutbox(onResult) { complete ->
+            val captured = proof ?: throw IllegalStateException("Переподключитесь к аккаунту MAX и повторите восстановление")
+            val result = synchronized(connectLock) {
+                MaxAuthRuntime.serialized { owner ->
+                    if (!isCurrentTextQueueProof(captured)) return@serialized false to null
+                    val recovered = owner.confirmRecovery(captured.ticket, captured.physicalGeneration)
+                    val publication = MaxAuthRuntime.preparePublication(owner)
+                    synchronized(authAdmissionLock) {
+                        if (!isCurrentTextQueueProof(captured)) return@synchronized false to publication
+                        if (recovered || publication.view?.phase == MaxAuthOwnershipPhase.BLOCKED) {
+                            MaxAuthRuntime.publish(publication)
+                            if (!recovered) {
+                                authorized = false
+                                textQueueProof = null
+                            }
+                        }
+                        recovered to publication
+                    }
+                }
+            }
+            check(result.first) { if (result.second?.view?.phase == MaxAuthOwnershipPhase.BLOCKED) "Хранилище очереди заблокировано" else "Сессия MAX изменилась; повторите восстановление" }
+            val runtime = textOutboxRuntime(expectedEpoch, create = true)
+            check(runtime.namespace == MaxAuthRuntime.namespace && runtime.accountId == MaxAuthRuntime.accountId) {
+                "Очередь принадлежит другому входу"
+            }
+            complete(null)
+            runCatching { drainTextOutbox(runtime) }
+            runCatching { runtime.snapshot().forEach { notifyTextOutboxChanged(it.key.chatId) } }
+        }
+    }
+
+    private fun <T> submitTextOutbox(onResult: (T?, Throwable?) -> Unit, action: ((T) -> Unit) -> Unit) {
+        val completed = java.util.concurrent.atomic.AtomicBoolean(false)
+        val complete: (T?, Throwable?) -> Unit = { value, error ->
+            if (completed.compareAndSet(false, true)) {
+                try { onResult(value, error) } catch (callbackError: Throwable) { MaxLog.e("text outbox callback failed", callbackError) }
+            }
+        }
+        try {
+            textOutboxWorker.execute {
+                try { action { value -> complete(value, null) } } catch (error: Throwable) { complete(null, error) }
+            }
+        } catch (error: Throwable) { complete(null, error) }
+    }
+
+    private fun submitTextOutbox(onResult: (Throwable?) -> Unit, action: ((Throwable?) -> Unit) -> Unit) {
+        val completed = java.util.concurrent.atomic.AtomicBoolean(false)
+        val complete: (Throwable?) -> Unit = { error ->
+            if (completed.compareAndSet(false, true)) {
+                try { onResult(error) } catch (callbackError: Throwable) { MaxLog.e("text outbox callback failed", callbackError) }
+            }
+        }
+        try {
+            textOutboxWorker.execute {
+                try { action(complete) } catch (error: Throwable) { complete(error) }
+            }
+        } catch (error: Throwable) { complete(error) }
+    }
+
+    private fun textOutboxRuntime(expectedEpoch: Long, create: Boolean): MaxOutboxRuntime {
+        ensureAuthRuntime()
+        check(accountEpoch == expectedEpoch && !authRetirementPending) { "Аккаунт MAX изменился" }
+        val view = MaxAuthRuntime.cachedView() ?: throw IllegalStateException("Состояние входа MAX недоступно")
+        check(view.phase in setOf(MaxAuthOwnershipPhase.ACTIVE, MaxAuthOwnershipPhase.RECOVERY_REQUIRED)) {
+            "Войдите в аккаунт MAX"
+        }
+        val namespace = MaxAuthRuntime.namespace ?: throw IllegalStateException("Вход MAX не подтверждён")
+        val accountId = MaxAuthRuntime.accountId
+        check(accountId != 0L) { "ID аккаунта MAX не подтверждён" }
+        val identity = TextOutboxIdentity(namespace, accountId, expectedEpoch)
+        val existing = textOutboxRuntime
+        if (existing != null && textOutboxIdentity == identity) return existing
+        check(create) { "Очередь ещё не загружена" }
+        val proof = synchronized(authAdmissionLock) {
+            textQueueProof?.takeIf {
+                it.epoch == expectedEpoch && it.epoch == accountEpoch && session === it.session &&
+                    physicalGeneration == it.physicalGeneration && authorized && !authRetirementPending
+            }
+        } ?: throw IllegalStateException("Переподключитесь к аккаунту MAX")
+        existing?.close()
+        synchronized(authAdmissionLock) {
+            if (textOutboxRuntime === existing) {
+                textOutboxRuntime = null
+                textOutboxIdentity = null
+                textOutboxRuntimeDirectory = null
+            }
+        }
+        val context = org.telegram.messenger.ApplicationLoader.applicationContext
+            ?: throw IllegalStateException("Application context unavailable")
+        val directory = MaxTextOutboxSupport.directory(context.noBackupFilesDir, namespace)
+        val media = MaxMediaSnapshots(File(directory, "media"))
+        val store = MaxOutboxStore(directory)
+        val journal = MaxOutboxJournal(MaxOutboxCore(), store, expectedAccountId = accountId)
+        val runtime = MaxOutboxRuntime(namespace, accountId, expectedEpoch, journal,
+            object : MaxOutboxTransport {
+                override fun send(record: MaxOutboxRecord, finalAdmission: () -> Boolean): MaxOutboxTransport.Result =
+                    sendOutboxOnce(identity, media, record, finalAdmission)
+            }, runtimeAdmission = {
+                !authRetirementPending && accountEpoch == identity.epoch &&
+                    MaxAuthRuntime.namespace == identity.namespace && MaxAuthRuntime.accountId == identity.accountId &&
+                    MaxAuthRuntime.cachedView()?.queueEligible == true
+            }, correlationAdmission = {
+                val proof = textQueueProof
+                val phase = MaxAuthRuntime.cachedView()?.phase
+                !authRetirementPending && proof != null && proof.epoch == identity.epoch &&
+                    proof.session === session && proof.physicalGeneration == physicalGeneration &&
+                    accountEpoch == identity.epoch && MaxAuthRuntime.namespace == identity.namespace &&
+                    MaxAuthRuntime.accountId == identity.accountId &&
+                    phase in setOf(MaxAuthOwnershipPhase.ACTIVE, MaxAuthOwnershipPhase.RECOVERY_REQUIRED)
+            })
+        runtime.restoreOnce()
+        runCatching { sweepOutboxMedia(runtime, media) }
+        val installed = synchronized(authAdmissionLock) {
+            if (authRetirementPending || accountEpoch != expectedEpoch || textQueueProof !== proof ||
+                session !== proof.session || physicalGeneration != proof.physicalGeneration ||
+                MaxAuthRuntime.namespace != namespace || MaxAuthRuntime.accountId != accountId) false
+            else {
+                textOutboxIdentity = identity
+                textOutboxRuntimeDirectory = directory
+                textOutboxRuntime = runtime
+                true
+            }
+        }
+        if (!installed) {
+            runtime.close()
+            throw IllegalStateException("Аккаунт MAX изменился")
+        }
+        return runtime
+    }
+
+    private fun armTextOutboxForNewSend(expectedEpoch: Long) {
+        val result = MaxAuthRuntime.serialized { owner ->
+            check(accountEpoch == expectedEpoch && !authRetirementPending) { "Аккаунт MAX изменился" }
+            val state = owner.view()
+            check(state.phase == MaxAuthOwnershipPhase.ACTIVE) {
+                if (state.phase == MaxAuthOwnershipPhase.RECOVERY_REQUIRED) "Подтвердите восстановление очереди перед отправкой" else "Вход MAX недоступен"
+            }
+            val armed = state.queueEligible || owner.armQueue()
+            val publication = MaxAuthRuntime.preparePublication(owner)
+            synchronized(authAdmissionLock) {
+                if (accountEpoch != expectedEpoch || authRetirementPending) return@serialized false to publication
+                if (armed || publication.view?.phase == MaxAuthOwnershipPhase.BLOCKED) {
+                    MaxAuthRuntime.publish(publication)
+                    if (!armed && publication.view?.phase == MaxAuthOwnershipPhase.BLOCKED) {
+                        authorized = false
+                        textQueueProof = null
+                    }
+                }
+            }
+            armed to publication
+        }
+        check(result.first && result.second.view?.queueEligible == true) {
+            if (result.second.view?.phase == MaxAuthOwnershipPhase.BLOCKED) "Хранилище очереди заблокировано" else "Очередь сообщений недоступна"
+        }
+    }
+
+    private fun isCurrentTextQueueProof(proof: TextQueueProof): Boolean = synchronized(authAdmissionLock) {
+        !authRetirementPending && accountEpoch == proof.epoch && session === proof.session &&
+            physicalGeneration == proof.physicalGeneration && textQueueProof === proof && authorized
+    }
+
+    private fun drainTextOutbox(runtime: MaxOutboxRuntime) {
+        if (!authorized || !healthy(session) || MaxAuthRuntime.cachedView()?.queueEligible != true) return
+        val rows = runtime.snapshot().filter { it.status == MaxOutboxStatus.QUEUED }
+        rows.forEach { dispatchTextOutbox(runtime, it.key) }
+        if (rows.any { it.intent.attachments.isNotEmpty() }) runCatching { sweepCurrentOutboxMedia(runtime) }
+    }
+
+    private fun sweepCurrentOutboxMedia(runtime: MaxOutboxRuntime) {
+        checkMediaOutboxOwner(runtime)
+        val directory = textOutboxRuntimeDirectory ?: return
+        check(directory.name == runtime.namespace) { "Очередь принадлежит другому входу" }
+        sweepOutboxMedia(runtime, MaxMediaSnapshots(File(directory, "media")))
+    }
+
+    private val directTextAcks = java.util.concurrent.ConcurrentHashMap<MaxOutboxKey, MaxMessage>()
+
+    // Confined to textOutboxWorker and held only while retrying an explicit server rejection.
+    private data class OutboxMediaRetry(val key: MaxOutboxKey, val live: Session, val wire: String)
+    private var outboxMediaRetry: OutboxMediaRetry? = null
+
+    private fun dispatchTextOutbox(runtime: MaxOutboxRuntime, key: MaxOutboxKey) {
+        try {
+            for (attempt in 1..30) {
+                runtime.dispatch(key)
+                val retry = outboxMediaRetry ?: break
+                if (attempt == 30 || retry.key != key) break
+                Thread.sleep(1_000L)
+                if (accountEpoch != runtime.accountEpoch || authRetirementPending || session !== retry.live ||
+                    !healthy(retry.live) || !runtime.retryPreSend(key)) break
+            }
+            val sent = directTextAcks.remove(key)
+            val identity = textOutboxIdentity
+            if (sent != null && identity != null && key.accountId == identity.accountId && identity.epoch == accountEpoch) {
+                applyConfirmedTextOutboxMessage(identity, key.chatId, sent)
+            }
+        } catch (error: Throwable) {
+            MaxLog.e("text outbox send failed", error)
+        } finally {
+            outboxMediaRetry = null
+        }
+        notifyTextOutboxChanged(key.chatId)
+    }
+
+    @OptIn(ExperimentalStdlibApi::class)
+    private fun sendOutboxOnce(
+        identity: TextOutboxIdentity,
+        media: MaxMediaSnapshots,
+        record: MaxOutboxRecord,
+        finalAdmission: () -> Boolean,
+    ): MaxOutboxTransport.Result {
+        val live = synchronized(authAdmissionLock) {
+            val captured = session
+            if (captured == null || !authorized || !healthy(captured) || authRetirementPending ||
+                accountEpoch != identity.epoch || MaxAuthRuntime.namespace != identity.namespace ||
+                MaxAuthRuntime.accountId != identity.accountId) return MaxOutboxTransport.Result(false)
+            pinSessionLocked(captured)
+            captured
+        }
+        try {
+            require(record.intent.attachments.size <= 1)
+            val scheduledAt = record.intent.scheduledAt
+            val attachment = record.intent.attachments.singleOrNull()
+            val retry = outboxMediaRetry
+            outboxMediaRetry = null
+            if (retry != null && (retry.live !== live || retry.key != record.key)) return MaxOutboxTransport.Result(false)
+            val wire = retry?.wire ?: run {
+                val elements = record.intent.elementsJson?.let(::JSONArray) ?: JSONArray()
+                val attachments = JSONArray()
+                if (attachment != null) {
+                    val data = media.resolve(identity.accountId, attachment.localRef).readBytes()
+                    attachments.put(uploadMediaAttachment(attachment.kind, attachment.fileName, data, identity.epoch, live,
+                        attachment.durationMs, attachment.wave?.hexToByteArray()))
+                }
+                val payload = MaxMessagePayloads.message(record.key.chatId, record.key.cid, record.intent.text,
+                    elements, attachments, record.intent.replyId, scheduledAt)
+                if (attachment?.kind in setOf("VIDEO", "AUDIO")) {
+                    payload.getJSONObject("message").put("isLive", false).put("detectShare", false)
+                }
+                payload.toString()
+            }
+            val admitted = synchronized(authAdmissionLock) {
+                session === live && accountEpoch == identity.epoch && authorized && !authRetirementPending &&
+                    healthy(live) && (scheduledAt == null || scheduledAt > System.currentTimeMillis()) && finalAdmission()
+            }
+            if (!admitted) return MaxOutboxTransport.Result(false)
+            val answer = try {
+                JSONObject(live.blocking.requestJson(OP_MSG_SEND, wire))
+            } catch (error: ru.kolibri.KolibriException) {
+                if (attachment?.kind in setOf("VIDEO", "ROUND_VIDEO", "AUDIO") &&
+                    error.message?.contains("errors.process.attachment.video.not.ready") == true) {
+                    outboxMediaRetry = OutboxMediaRetry(record.key, live, wire)
+                    return MaxOutboxTransport.Result(true, rejectedBeforeDelivery = true)
+                }
+                throw error
+            }
+            check(session === live && accountEpoch == identity.epoch && !authRetirementPending) {
+                "Результат отправки неизвестен; проверьте чат"
+            }
+            val message = MaxTextOutboxSupport.normalizeRpcAck(answer.optJSONObject("message"), record, identity.accountId, System.currentTimeMillis())
+                ?: throw IllegalStateException("Результат отправки неизвестен; проверьте чат")
+            if (scheduledAt == null) directTextAcks[record.key] = message
+            return MaxOutboxTransport.Result(true, message.id)
+        } finally {
+            unpinSession(live)
+        }
+    }
+
+    private fun applyConfirmedTextOutboxMessage(identity: TextOutboxIdentity, chatId: Long, message: MaxMessage) {
+        val accepted = synchronized(authAdmissionLock) {
+            if (authRetirementPending || accountEpoch != identity.epoch || MaxAuthRuntime.namespace != identity.namespace ||
+                MaxAuthRuntime.accountId != identity.accountId || message.senderId != identity.accountId || message.id <= 0L) false
+            else {
+                chatById(chatId)?.let { chat -> if (chat.lastMessage == null || chat.lastMessage!!.time <= message.time) chat.lastMessage = message }
+                true
+            }
+        }
+        if (accepted) forEachListener { it.onNewMessage(chatId, message) }
+    }
+
+    private fun correlateTextOutboxPush(chatId: Long, message: MaxMessage, live: Session, generation: Long, epoch: Long) {
+        if (message.senderId == 0L || message.id <= 0L || message.cid == 0L) return
+        val identity = textOutboxIdentity ?: return
+        if (identity.epoch != epoch || identity.accountId != message.senderId || session !== live || physicalGeneration != generation) return
+        try {
+            textOutboxWorker.execute {
+                if (!isCurrentLogin(live, generation, epoch) || MaxAuthRuntime.namespace != identity.namespace) return@execute
+                val runtime = textOutboxRuntime ?: return@execute
+                val row = runCatching { runtime.snapshot().firstOrNull {
+                    it.key == MaxOutboxKey(identity.accountId, chatId, message.cid)
+                } }.getOrNull() ?: return@execute
+                if (row.status !in setOf(MaxOutboxStatus.IN_FLIGHT, MaxOutboxStatus.DELIVERY_UNKNOWN) ||
+                    message.isService || message.attaches.map { attachment ->
+                        if (attachment.isVideo && attachment.raw.opt("videoType") is Number &&
+                            attachment.raw.optInt("videoType", -1) == 1) "ROUND_VIDEO" else attachment.type
+                    } != row.intent.attachments.map { it.kind } || message.forwardFrom != null ||
+                    message.forwardSenderId != 0L || message.scheduledAt != row.intent.scheduledAt ||
+                    message.text != row.intent.text || message.reply?.messageId != row.intent.replyId) return@execute
+                if (runtime.namespace == identity.namespace && runtime.accountId == identity.accountId && runtime.accountEpoch == identity.epoch &&
+                    runtime.correlateVerifiedSelf(message.senderId, chatId, message.cid, message.id, epoch)) {
+                    notifyTextOutboxChanged(chatId)
+                }
+            }
+        } catch (_: Throwable) { }
+    }
+
+    private fun notifyTextOutboxChanged(chatId: Long) = forEachListener { it.onTextOutboxChanged(chatId) }
+
     fun sendMessage(chatId: Long, local: MaxMessage, replyTo: Long?, onResult: (MaxMessage?, Throwable?) -> Unit) {
         io {
             try {
                 val message = JSONObject()
                     .put("cid", local.cid)
                     .put("text", local.text)
-                    .put("elements", JSONArray())
+                    .put("elements", JSONArray(local.elements.toString()))
                     .put("attaches", JSONArray())
                 if (replyTo != null && replyTo != 0L) {
                     message.put("link", JSONObject().put("type", "REPLY").put("chatId", chatId).put("messageId", replyTo))
@@ -1088,7 +2033,13 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
                 if (sent != null) onSent(chatId, sent)
                 return sent
             } catch (e: Throwable) {
-                if (!(e.message ?: "").contains("not.ready") || ++attempt >= 30) throw e
+                if (!(e.message ?: "").contains("not.ready") || ++attempt >= 30) {
+                    MaxLog.e("отправка: попыток $attempt, ответ сервера: ${MaxLog.describe(e)}")
+                    throw e
+                }
+                if (attempt == 1 || attempt % 10 == 0) {
+                    MaxLog.i("отправка: вложение ещё не готово, попытка $attempt")
+                }
                 Thread.sleep(1_000L)
             }
         }
@@ -1107,15 +2058,17 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
     }
 
     /** Правка своего сообщения (опкод 67), как у Komet. */
-    fun editMessage(chatId: Long, messageId: Long, text: String, onResult: (Throwable?) -> Unit) {
+    fun editMessage(chatId: Long, messageId: Long, text: String, elements: JSONArray = JSONArray(), onResult: (Throwable?) -> Unit) {
+        val epoch = accountEpoch
+        val capturedElements = JSONArray(elements.toString())
         io {
             try {
                 val payload = JSONObject()
                     .put("messageId", messageId)
                     .put("chatId", chatId)
-                    .put("elements", JSONArray())
+                    .put("elements", capturedElements)
                     .put("text", text)
-                request(OP_MSG_EDIT, payload)
+                requestOnce(OP_MSG_EDIT, payload, epoch)
                 onResult(null)
             } catch (e: Throwable) {
                 MaxLog.e("editMessage failed", e)
@@ -1126,15 +2079,18 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
 
     /** Удаление (опкод 66): у себя или у всех. */
     fun deleteMessages(chatId: Long, ids: List<Long>, forEveryone: Boolean, onResult: (Throwable?) -> Unit) {
+        val epoch = accountEpoch
+        val cache = MaxCache.capture(MaxAuthRuntime.namespace)
+        val selected = ids.toList()
         io {
             try {
                 val payload = JSONObject()
-                    .put("messageIds", JSONArray(ids))
+                    .put("messageIds", JSONArray(selected))
                     .put("chatId", chatId)
                     .put("forMe", !forEveryone)
                     .put("itemType", "REGULAR")
-                request(OP_MSG_DELETE, payload)
-                forEachListener { it.onMessagesDeleted(chatId, ids) }
+                requestOnce(OP_MSG_DELETE, payload, epoch)
+                publishDeletedMessages(chatId, selected, epoch, cache)
                 onResult(null)
             } catch (e: Throwable) {
                 MaxLog.e("deleteMessages failed", e)
@@ -1143,8 +2099,25 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
         }
     }
 
+    private fun publishDeletedMessages(chatId: Long, ids: List<Long>, epoch: Long, cache: MaxCache.Handle?) {
+        val confirmed = ids.filter { it > 0L }.toSet()
+        if (confirmed.isEmpty()) return
+        cache?.removeHistoryMessages(chatId, confirmed)
+        val previewCleared = synchronized(authAdmissionLock) {
+            if (accountEpoch != epoch || authRetirementPending) return
+            val chat = chatById(chatId)
+            if (chat?.lastMessage?.id in confirmed) {
+                chat?.lastMessage = null
+                true
+            } else false
+        }
+        forEachListener { it.onMessagesDeleted(chatId, confirmed.toList()) }
+        if (previewCleared) chatsChanged()
+    }
+
     /** Пересылка (опкод 64 со ссылкой FORWARD), как у Komet. */
     fun forwardMessage(targetChatId: Long, sourceChatId: Long, messageId: Long, onResult: (Throwable?) -> Unit) {
+        val epoch = accountEpoch
         io {
             try {
                 val message = JSONObject()
@@ -1154,7 +2127,20 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
                     .put("attaches", JSONArray())
                     .put("cid", -System.currentTimeMillis())
                     .put("link", JSONObject().put("type", "FORWARD").put("chatId", sourceChatId).put("messageId", messageId))
-                send(targetChatId, message)
+                val payload = JSONObject().put("chatId", targetChatId).put("message", message).put("notify", true)
+                val answer = JSONObject(requestOnce(OP_MSG_SEND, payload, epoch))
+                val sent = MaxMessage.parse(answer.optJSONObject("message"))?.takeIf { it.id > 0L }
+                    ?: error("Не удалось подтвердить пересылку. Проверьте чат")
+                val updated = synchronized(authAdmissionLock) {
+                    val chat = chatById(targetChatId)
+                    if (accountEpoch != epoch || authRetirementPending || chat == null ||
+                        (chat.lastMessage?.time ?: Long.MIN_VALUE) > sent.time) false else {
+                        chat.lastMessage = sent
+                        chats = listOf(chat) + chats.filter { it.id != targetChatId }
+                        true
+                    }
+                }
+                if (updated) chatsChanged()
                 onResult(null)
             } catch (e: Throwable) {
                 MaxLog.e("forwardMessage failed", e)
@@ -1180,21 +2166,28 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
      * снятие — опкод 179. В ответе `reactionInfo`; сверено с Komet (messages.dart).
      */
     fun setReaction(chatId: Long, messageId: Long, emoji: String?, onResult: (MaxReactions?, Throwable?) -> Unit) {
+        val key = chatId to messageId
+        val sequence = reactionSequence.incrementAndGet()
+        val epoch = accountEpoch
+        reactionRequests[key] = sequence
         io {
             try {
                 val payload = JSONObject().put("chatId", chatId).put("messageId", messageId)
                 val answer = if (emoji == null) {
-                    JSONObject(request(OP_MSG_CANCEL_REACTION, payload))
+                    JSONObject(requestOnce(OP_MSG_CANCEL_REACTION, payload, epoch))
                 } else {
                     payload.put("reaction", JSONObject().put("reactionType", "EMOJI").put("id", emoji))
-                    JSONObject(request(OP_MSG_REACTION, payload))
+                    JSONObject(requestOnce(OP_MSG_REACTION, payload, epoch))
                 }
                 val info = MaxReactions.parse(answer.optJSONObject("reactionInfo"), emoji)
-                forEachListener { it.onReactionsChanged(chatId, messageId, info) }
+                if (accountEpoch != epoch || reactionRequests[key] != sequence) return@io
                 onResult(info, null)
             } catch (e: Throwable) {
+                if (accountEpoch != epoch || reactionRequests[key] != sequence) return@io
                 MaxLog.e("setReaction failed", e)
                 onResult(null, e)
+            } finally {
+                reactionRequests.remove(key, sequence)
             }
         }
     }
@@ -1252,11 +2245,15 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
 
     /** Очистить историю: опкод 54 `{chatId, lastEventTime, forAll}`. */
     fun clearHistory(chatId: Long, forAll: Boolean, onResult: (Throwable?) -> Unit) = call(onResult) {
+        val epoch = accountEpoch
+                val namespace = MaxAuthRuntime.namespace
+                val cache = MaxCache.capture(namespace)
         val chat = chatById(chatId)
         request(OP_CHAT_CLEAR, JSONObject().put("chatId", chatId).put("lastEventTime", chat?.sortTime ?: System.currentTimeMillis()).put("forAll", forAll))
         chat?.lastMessage = null
         chat?.unread = 0
-        MaxCache.saveHistory(chatId, JSONArray())
+        check(epoch == accountEpoch && !authRetirementPending) { "Аккаунт MAX изменился" }
+        cache?.saveHistory(chatId, JSONArray())
         chatsChanged()
     }
 
@@ -1641,11 +2638,22 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
 
     /** Опкод 272 `{folderSync: 0}` → `folders`, `foldersOrder` (Komet syncFromServer). */
     fun loadFolders() {
+        val live = session ?: return
+        loadFolders(live, physicalGeneration, accountEpoch)
+    }
+
+    private fun loadFolders(live: Session, generation: Long, epoch: Long) {
         io {
             try {
-                val answer = JSONObject(request(OP_FOLDERS_GET, JSONObject().put("folderSync", 0)))
-                folders = MaxFolder.parseList(answer.optJSONArray("folders"), answer.optJSONArray("foldersOrder"))
+                if (!isCurrentLogin(live, generation, epoch)) return@io
+                val answer = JSONObject(live.blocking.requestJson(OP_FOLDERS_GET, JSONObject().put("folderSync", 0).toString()))
+                val parsed = MaxFolder.parseList(answer.optJSONArray("folders"), answer.optJSONArray("foldersOrder"))
                     .filter { !it.isAllChats }
+                val applied = synchronized(authAdmissionLock) {
+                    if (authRetirementPending || !authorized || session !== live || physicalGeneration != generation || accountEpoch != epoch) false
+                    else { folders = parsed; true }
+                }
+                if (!applied) return@io
                 chatsChanged()
             } catch (e: Throwable) {
                 MaxLog.e("loadFolders failed", e)
@@ -1659,9 +2667,16 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
 
     /** Лента колец (опкод 208 `{cursor: "", count}` -> `storiesPreviews`), как Komet loadFeed. */
     fun loadStories() {
+        val live = session ?: return
+        loadStories(live, physicalGeneration, accountEpoch)
+    }
+
+    private fun loadStories(live: Session, generation: Long, epoch: Long) {
         io {
             try {
-                val answer = JSONObject(request(OP_STORIES_LIST, JSONObject().put("cursor", "").put("count", 30)))
+                if (!isCurrentLogin(live, generation, epoch)) return@io
+                val answer = JSONObject(live.blocking.requestJson(OP_STORIES_LIST, JSONObject().put("cursor", "").put("count", 30).toString()))
+                if (!isCurrentLogin(live, generation, epoch)) return@io
                 val raw = answer.optJSONArray("storiesPreviews")
                 val list = ArrayList<MaxStoryPreview>()
                 if (raw != null) for (i in 0 until raw.length()) MaxStoryPreview.parse(raw.optJSONObject(i))?.let { list.add(it) }
@@ -1669,16 +2684,23 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
                 val me = MaxStore.accountId
                 if (me != 0L && list.none { it.owner.id == me }) {
                     try {
-                        val own = JSONObject(request(OP_STORIES_GET_BY_OWNER, JSONObject().put("owners", JSONArray().put(MaxStoryOwner(me, 0).toJson()))))
+                        if (!isCurrentLogin(live, generation, epoch)) return@io
+                        val own = JSONObject(live.blocking.requestJson(OP_STORIES_GET_BY_OWNER, JSONObject().put("owners", JSONArray().put(MaxStoryOwner(me, 0).toJson())).toString()))
+                        if (!isCurrentLogin(live, generation, epoch)) return@io
                         own.optJSONArray("storiesPreviews")?.let { arr ->
                             for (i in 0 until arr.length()) MaxStoryPreview.parse(arr.optJSONObject(i))?.let { list.add(it) }
                         }
-                        applyPeerStories(own.optJSONArray("peerStories"))
+                        applyPeerStories(own.optJSONArray("peerStories"), live, generation, epoch)
                     } catch (ignored: Throwable) {
                     }
                 }
-                MaxStoriesStore.replaceAll(list)
-                resolveMissing(list.filter { it.owner.type == 0 }.map { it.owner.id })
+                val applied = synchronized(authAdmissionLock) {
+                    if (authRetirementPending || !authorized || session !== live || physicalGeneration != generation || accountEpoch != epoch) false
+                    else { MaxStoriesStore.replaceAll(list); true }
+                }
+                if (!applied) return@io
+                resolveMissing(list.filter { it.owner.type == 0 }.map { it.owner.id }, live, generation, epoch)
+                if (!isCurrentLogin(live, generation, epoch)) return@io
                 storiesChanged()
             } catch (e: Throwable) {
                 MaxLog.e("loadStories failed", e)
@@ -1686,12 +2708,17 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
         }
     }
 
-    private fun applyPeerStories(raw: JSONArray?) {
+    private fun applyPeerStories(raw: JSONArray?, live: Session? = null, generation: Long = physicalGeneration, epoch: Long = accountEpoch) {
         if (raw == null) return
+        val parsed = LinkedHashMap<Long, List<MaxStory>>()
         for (i in 0 until raw.length()) {
             val peer = raw.optJSONObject(i) ?: continue
             val owner = MaxStoryOwner.parse(peer.optJSONObject("owner")) ?: continue
-            MaxStoriesStore.stories[owner.id] = MaxStory.parseList(peer.optJSONArray("stories"))
+            parsed[owner.id] = MaxStory.parseList(peer.optJSONArray("stories"))
+        }
+        synchronized(authAdmissionLock) {
+            if (live != null && (authRetirementPending || !authorized || session !== live || physicalGeneration != generation || accountEpoch != epoch)) return
+            MaxStoriesStore.stories.putAll(parsed)
         }
     }
 
@@ -1699,8 +2726,14 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
     fun storiesOf(owner: MaxStoryOwner, onResult: (List<MaxStory>?, Throwable?) -> Unit) {
         io {
             try {
-                val answer = JSONObject(request(OP_STORIES_GET_BY_OWNER, JSONObject().put("owners", JSONArray().put(owner.toJson()))))
-                applyPeerStories(answer.optJSONArray("peerStories"))
+                val live = session ?: throw IllegalStateException("нет соединения с MAX")
+                val generation = physicalGeneration
+                val epoch = accountEpoch
+                if (!isCurrentLogin(live, generation, epoch)) throw IllegalStateException("Сессия входа устарела")
+                val answer = JSONObject(live.blocking.requestJson(OP_STORIES_GET_BY_OWNER, JSONObject().put("owners", JSONArray().put(owner.toJson())).toString()))
+                if (!isCurrentLogin(live, generation, epoch)) throw IllegalStateException("Сессия входа устарела")
+                applyPeerStories(answer.optJSONArray("peerStories"), live, generation, epoch)
+                if (!isCurrentLogin(live, generation, epoch)) throw IllegalStateException("Сессия входа устарела")
                 onResult(MaxStoriesStore.stories[owner.id] ?: emptyList(), null)
             } catch (e: Throwable) {
                 MaxLog.e("storiesOf failed", e)
@@ -1893,19 +2926,113 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
         }
     }
 
-    data class StickerPack(val name: String, val ids: List<Long>)
-    data class Sticker(val id: Long, val url: String)
+    fun detailedReactions(chatId: Long, messageId: Long, onResult: (List<Pair<Long, String>>?, Throwable?) -> Unit) {
+        io {
+            try {
+                val answer = JSONObject(request(181, JSONObject().put("chatId", chatId)
+                    .put("messageId", messageId).put("count", 100)))
+                val raw = answer.optJSONArray("reactions") ?: JSONArray()
+                val rows = ArrayList<Pair<Long, String>>()
+                for (i in 0 until raw.length()) {
+                    val item = raw.optJSONObject(i) ?: continue
+                    val id = item.optLong("userId")
+                    val reaction = item.optString("reaction")
+                    if (id != 0L && reaction.isNotEmpty()) rows.add(id to reaction)
+                }
+                resolveMissing(rows.map { it.first })
+                onResult(rows, null)
+            } catch (e: Throwable) { onResult(null, e) }
+        }
+    }
+
+    fun scheduledMessages(chatId: Long, onResult: (List<MaxMessage>?, Throwable?) -> Unit) {
+        val epoch = accountEpoch
+        io {
+            try {
+                val proof = textQueueProof?.takeIf { it.epoch == epoch && isCurrentTextQueueProof(it) }
+                val answer = JSONObject(requestOnce(OP_CHAT_HISTORY, MaxMessagePayloads.delayedHistory(chatId), epoch, proof?.session))
+                val messages = MaxMessage.parseList(answer.optJSONArray("messages"))
+                if (proof != null) messages.forEach {
+                    correlateTextOutboxPush(chatId, it, proof.session, proof.physicalGeneration, epoch)
+                }
+                onResult(messages, null)
+            } catch (e: Throwable) { onResult(null, e) }
+        }
+    }
+
+    /** New non-idempotent operations never use request()'s reconnect-and-replay path. */
+    private fun requestOnce(opcode: Int, payload: JSONObject, epoch: Long, expectedSession: Session? = null): String {
+        check(accountEpoch == epoch && !authRetirementPending) { "Аккаунт изменился" }
+        ensureOnline()
+        val live = synchronized(authAdmissionLock) {
+            check(accountEpoch == epoch && authorized && !authRetirementPending) { "Аккаунт изменился" }
+            val captured = session ?: throw IllegalStateException("Нет соединения")
+            check(expectedSession == null || captured === expectedSession) { "Соединение изменилось" }
+            pinSessionLocked(captured)
+            captured
+        }
+        try {
+            // Do not resolve the mutable session again after capture, and never retry here.
+            checkMediaSession(epoch, live)
+            val result = live.blocking.requestJson(opcode, payload.toString())
+            check(accountEpoch == epoch && session === live && !authRetirementPending) {
+                "Соединение изменилось. Проверьте результат операции"
+            }
+            return result
+        } finally {
+            unpinSession(live)
+        }
+    }
+
+    fun botCallback(chatId: Long, messageId: Long, callbackId: String, payload: String?, onResult: (JSONObject?, Throwable?) -> Unit) {
+        val epoch = accountEpoch
+        io {
+            try {
+                val answer = JSONObject(requestOnce(118,
+                    MaxBotKeyboard.callbackPayload(chatId, messageId, callbackId, payload), epoch))
+                onResult(answer, null)
+            } catch (e: Throwable) { onResult(null, e) }
+        }
+    }
+
+    fun editScheduledMessage(chatId: Long, messageId: Long, text: String, timeToFire: Long, onResult: (Throwable?) -> Unit) {
+        val epoch = accountEpoch
+        io {
+            try {
+                requestOnce(OP_MSG_EDIT, MaxMessagePayloads.editDelayed(chatId, messageId, text, timeToFire), epoch)
+                onResult(null)
+            } catch (e: Throwable) { onResult(e) }
+        }
+    }
+
+    fun deleteScheduledMessage(chatId: Long, messageId: Long, onResult: (Throwable?) -> Unit) {
+        val epoch = accountEpoch
+        io {
+            try {
+                requestOnce(OP_MSG_DELETE, JSONObject().put("chatId", chatId)
+                    .put("messageIds", JSONArray().put(messageId)).put("forMe", false).put("itemType", "DELAYED"), epoch)
+                onResult(null)
+            } catch (e: Throwable) { onResult(e) }
+        }
+    }
+
+    data class StickerPack(val name: String, val ids: List<Long>, val id: Long = 0L, val favorite: Boolean = false)
+    data class Sticker(val id: Long, val url: String, val lottieUrl: String? = null, val setId: Long = 0L)
 
     fun stickerPacks(onResult: (List<StickerPack>, Throwable?) -> Unit) {
         io {
             try {
                 fun sections(type: String): JSONObject = JSONObject(request(27, JSONObject().put("type", type).put("sync", 0)))
                 val ids = LinkedHashSet<Long>()
+                val favorites = HashSet<Long>()
                 fun addIds(array: JSONArray?) { if (array != null) for (i in 0 until array.length()) array.optLong(i).takeIf { it != 0L }?.let { ids.add(it) } }
                 val fav = sections("FAVORITE_STICKER").optJSONArray("sections")
                 if (fav != null) for (i in 0 until fav.length()) {
                     val s = fav.optJSONObject(i) ?: continue
-                    if (s.optString("id") == "FAVORITE_STICKER_SETS") addIds(s.optJSONArray("stickerSets"))
+                    if (s.optString("id") == "FAVORITE_STICKER_SETS") {
+                        addIds(s.optJSONArray("stickerSets"))
+                        favorites.addAll(ids)
+                    }
                 }
                 val sections = sections("STICKER").optJSONArray("sections")
                 var marker = 0L
@@ -1931,7 +3058,8 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
                         val pack = arr.optJSONObject(i) ?: continue
                         val stickers = pack.optJSONArray("stickers") ?: JSONArray()
                         val stickerIds = (0 until stickers.length()).map { stickers.optLong(it) }.filter { it != 0L }
-                        byId[pack.optLong("id")] = StickerPack(pack.optString("name", "Стикеры"), stickerIds)
+                        val id = pack.optLong("id")
+                        byId[id] = StickerPack(pack.optString("name", "Стикеры"), stickerIds, id, id in favorites)
                     }
                     batch.mapNotNullTo(packs) { byId[it] }
                 }
@@ -1951,7 +3079,8 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
                         val item = arr.optJSONObject(i) ?: continue
                         val id = item.optLong("id")
                         val url = item.optString("url", "")
-                        if (id != 0L && url.isNotEmpty()) found[id] = Sticker(id, url)
+                        if (id != 0L && url.isNotEmpty()) found[id] = Sticker(id, url,
+                            item.optString("lottieUrl", "").ifEmpty { null }, item.optLong("setId"))
                     }
                 }
                 onResult(ids.mapNotNull { found[it] }, null)
@@ -1959,10 +3088,42 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
         }
     }
 
-    fun sendSticker(chatId: Long, stickerId: Long, cid: Long, onResult: (MaxMessage?, Throwable?) -> Unit) {
+    /** Favorites in MAX are sets, not individual sticker IDs (Komet stickers.dart). */
+    fun favoriteStickerPack(setId: Long, favorite: Boolean, onResult: (Throwable?) -> Unit) {
+        require(setId != 0L)
+        io {
+            try {
+                val payload = JSONObject().put("type", "FAVORITE_STICKER_SET")
+                if (favorite) payload.put("id", setId) else payload.put("ids", JSONArray().put(setId))
+                val answer = JSONObject(request(if (favorite) 29 else 259, payload))
+                check(answer.optBoolean("success")) { "Не удалось изменить избранные наборы" }
+                onResult(null)
+            } catch (e: Throwable) { onResult(e) }
+        }
+    }
+
+    fun recentStickers(onResult: (List<Long>, Throwable?) -> Unit) {
+        io {
+            try {
+                val answer = JSONObject(request(27, JSONObject().put("type", "STICKER").put("sync", 0)))
+                val sections = answer.optJSONArray("sections") ?: JSONArray()
+                val ids = LinkedHashSet<Long>()
+                for (i in 0 until sections.length()) {
+                    val section = sections.optJSONObject(i) ?: continue
+                    if (section.optString("type") != "RECENTS") continue
+                    val recent = section.optJSONArray("recentsList") ?: continue
+                    for (j in 0 until recent.length()) recent.optLong(j).takeIf { it != 0L }?.let(ids::add)
+                }
+                onResult(ids.toList(), null)
+            } catch (e: Throwable) { onResult(emptyList(), e) }
+        }
+    }
+
+    fun sendSticker(chatId: Long, stickerId: Long, cid: Long, replyId: Long? = null, onResult: (MaxMessage?, Throwable?) -> Unit) {
         io {
             try {
                 val message = JSONObject().put("cid", cid).put("attaches", JSONArray().put(JSONObject().put("_type", "STICKER").put("stickerId", stickerId)))
+                if (replyId != null && replyId != 0L) message.put("link", JSONObject().put("type", "REPLY").put("chatId", chatId).put("messageId", replyId))
                 onResult(send(chatId, message), null)
             } catch (e: Throwable) { onResult(null, e) }
         }
@@ -1973,28 +3134,181 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
      * загрузка частями через ядро, затем вложение `{videoType: 0, _type: VIDEO, token}`.
      * Сверено с Komet (requestVideoUploadUrl, uploadVideoFile, sendVideoMessage).
      */
-    fun sendVideo(chatId: Long, data: ByteArray, caption: String, cid: Long = -System.currentTimeMillis(), onResult: (MaxMessage?, Throwable?) -> Unit) {
+    fun sendRoundVideo(chatId: Long, data: ByteArray, durationMs: Long, cid: Long, replyId: Long? = null, onResult: (MaxMessage?, Throwable?) -> Unit) {
+        require(data.isNotEmpty() && data.size <= 100 * 1024 * 1024 && durationMs in 1..60_000)
+        val epoch = accountEpoch
         io {
             try {
-                val answer = JSONObject(request(OP_VIDEO_UPLOAD, JSONObject().put("uploaderType", 0).put("type", 0).put("count", 1)))
-                val info = answer.optJSONArray("info")?.optJSONObject(0)
-                    ?: throw IllegalStateException("сервер не выдал адрес загрузки")
-                val url = info.optString("url", "")
-                val token = info.optString("token", "")
-                if (url.isEmpty() || token.isEmpty()) throw IllegalStateException("сервер не выдал адрес загрузки")
-                val live = session ?: throw IllegalStateException("нет соединения с MAX")
-                if (!live.blocking.uploadVideo(url, data, 2 * 1024 * 1024, 4)) throw IllegalStateException("видео не загрузилось")
+                ensureOnline()
+                val live = synchronized(connectLock) {
+                    check(accountEpoch == epoch && authorized) { "Аккаунт изменился" }
+                    session ?: throw IllegalStateException("Нет соединения")
+                }
+                val attachment = uploadMediaAttachment("ROUND_VIDEO", null, data, epoch, live, durationMs)
+                val payload = MaxMessagePayloads.message(chatId, cid, "", attaches = JSONArray().put(attachment), replyId = replyId)
+                val sent = MaxMessage.parse(JSONObject(requestOnce(OP_MSG_SEND, payload, epoch, live)).optJSONObject("message"))
+                    ?: throw IllegalStateException("Не удалось подтвердить отправку. Проверьте чат перед повтором")
+                onSent(chatId, sent)
+                onResult(sent, null)
+            } catch (e: Throwable) { onResult(null, e) }
+        }
+    }
+
+    private fun mediaSession(expectedEpoch: Long?): Session? {
+        if (expectedEpoch == null) return null
+        check(accountEpoch == expectedEpoch && !authRetirementPending) { "Аккаунт MAX изменился" }
+        ensureOnline()
+        return synchronized(authAdmissionLock) {
+            check(accountEpoch == expectedEpoch && authorized && !authRetirementPending) { "Аккаунт MAX изменился" }
+            (session ?: throw IllegalStateException("Нет соединения с MAX")).also(::pinSessionLocked)
+        }
+    }
+
+    private fun checkMediaSession(epoch: Long, live: Session) = synchronized(authAdmissionLock) {
+        check(accountEpoch == epoch && authorized && !authRetirementPending && session === live) {
+            "Соединение MAX изменилось"
+        }
+    }
+
+    private fun mediaRequestOnce(opcode: Int, payload: JSONObject, epoch: Long, live: Session): String {
+        checkMediaSession(epoch, live)
+        val answer = live.blocking.requestJson(opcode, payload.toString())
+        checkMediaSession(epoch, live)
+        return answer
+    }
+
+    private fun mediaUploadRequest(opcode: Int, payload: JSONObject, epoch: Long?, live: Session?): JSONObject =
+        JSONObject(if (epoch == null) request(opcode, payload) else mediaRequestOnce(opcode, payload, epoch, checkNotNull(live)))
+
+    private fun uploadMediaAttachment(
+        kind: String,
+        fileName: String?,
+        data: ByteArray,
+        epoch: Long?,
+        captured: Session?,
+        durationMs: Long? = null,
+        wave: ByteArray? = null,
+    ): JSONObject {
+        fun requestUpload(opcode: Int, payload: JSONObject): Pair<JSONObject, Session> {
+            val answer = mediaUploadRequest(opcode, payload, epoch, captured)
+            val live = captured ?: session ?: error("нет соединения с MAX")
+            if (epoch != null) checkMediaSession(epoch, live)
+            return answer to live
+        }
+        return when (kind) {
+            "PHOTO" -> {
+                val (answer, live) = requestUpload(OP_PHOTO_UPLOAD, JSONObject().put("count", 1))
+                val url = answer.optString("url")
+                check(url.isNotBlank()) { "сервер не выдал адрес загрузки" }
+                val result = live.blocking.uploadPhoto(url, data, "photo.jpg")
+                check(result.status == 200) { "фото не загрузилось: ${result.status}" }
+                val token = photoToken(String(result.body, Charsets.UTF_8))
+                    ?: error("сервер не вернул токен фото")
+                JSONObject().put("_type", "PHOTO").put("photoToken", token)
+            }
+            "VIDEO", "ROUND_VIDEO" -> {
+                val round = kind == "ROUND_VIDEO"
+                val (answer, live) = requestUpload(OP_VIDEO_UPLOAD, MaxMessagePayloads.videoUpload(round))
+                val info = answer.optJSONArray("info")?.optJSONObject(0) ?: error("сервер не выдал адрес загрузки")
+                val url = info.optString("url")
+                val token = info.optString("token")
+                check(url.isNotBlank() && token.isNotBlank()) { "сервер не выдал адрес загрузки" }
+                check(live.blocking.uploadVideo(url, data, 2 * 1024 * 1024, 4)) { "видео не загрузилось" }
+                MaxMessagePayloads.video(token, round, durationMs ?: 0L)
+            }
+            "AUDIO" -> {
+                val duration = checkNotNull(durationMs)
+                val waveform = checkNotNull(wave)
+                val answer = requestUpload(OP_VIDEO_UPLOAD,
+                    JSONObject().put("uploaderType", 1).put("type", 2).put("count", 1)).first
+                val info = answer.optJSONArray("info")?.optJSONObject(0) ?: error("сервер не выдал адрес загрузки")
+                val url = info.optString("url")
+                val token = info.optString("token")
+                check(url.isNotBlank() && token.isNotBlank()) { "сервер не выдал адрес загрузки" }
+                val body = uploadVoice(url, data)
+                if (body.contains("error_msg") || body.contains("error_code")) {
+                    error("сервер отклонил голосовое")
+                }
+                JSONObject()
+                    .put("duration", duration)
+                    .put("_type", "AUDIO")
+                    .put("wave", JSONObject().put("\$bin", Base64.encodeToString(waveform, Base64.NO_WRAP)))
+                    .put("token", token)
+            }
+            "FILE" -> {
+                val (answer, live) = requestUpload(OP_FILE_UPLOAD, JSONObject().put("count", 1))
+                val info = answer.optJSONArray("info")?.optJSONObject(0) ?: error("сервер не выдал адрес загрузки")
+                val url = info.optString("url")
+                val fileId = info.optLong("fileId", 0L)
+                val token = info.optString("token")
+                check(url.isNotBlank() && (token.isNotBlank() || fileId > 0L)) { "сервер не выдал адрес загрузки" }
+                val result = live.blocking.uploadFile(url, data, fileName ?: "file")
+                check(result.status == 200) { "файл не загрузился: ${result.status}" }
+                JSONObject().put("_type", "FILE").apply {
+                    if (token.isNotEmpty()) put("token", token) else put("fileId", fileId)
+                }
+            }
+            else -> error("Неподдерживаемое вложение")
+        }
+    }
+
+    private fun requestPickedMediaSend(payload: JSONObject, epoch: Long, live: Session): String {
+        var attempt = 1
+        while (true) {
+            try {
+                return mediaRequestOnce(OP_MSG_SEND, payload, epoch, live)
+            } catch (error: Exception) {
+                if (attempt >= 30 || error.message?.contains("errors.process.attachment.video.not.ready") != true) throw error
+                attempt++
+                Thread.sleep(1_000L)
+            }
+        }
+    }
+
+    private fun sendPickedMedia(chatId: Long, message: JSONObject, epoch: Long?, live: Session?, replyId: Long?): MaxMessage? {
+        MaxMessagePayloads.addReply(message, chatId, replyId)
+        if (epoch == null) return send(chatId, message)
+        val payload = JSONObject().put("chatId", chatId).put("message", message).put("notify", true)
+        val sent = try {
+            MaxMessage.parse(JSONObject(requestPickedMediaSend(payload, epoch, checkNotNull(live))).optJSONObject("message"))
+                ?.takeIf { it.id > 0L }
+        } catch (error: Exception) {
+            throw IllegalStateException("Не удалось подтвердить отправку. Проверьте чат", error)
+        } ?: throw IllegalStateException("Не удалось подтвердить отправку. Проверьте чат")
+        val updated = synchronized(authAdmissionLock) {
+            val chat = chatById(chatId)
+            if (accountEpoch != epoch || authRetirementPending || session !== live ||
+                chat == null || (chat.lastMessage?.time ?: Long.MIN_VALUE) > sent.time) false
+            else {
+                chat.lastMessage = sent
+                chats = listOf(chat) + chats.filter { it.id != chatId }
+                true
+            }
+        }
+        if (updated) chatsChanged()
+        return sent
+    }
+
+    fun sendVideo(chatId: Long, data: ByteArray, caption: String, cid: Long = -System.currentTimeMillis(),
+                  expectedEpoch: Long? = null, replyId: Long? = null, onResult: (MaxMessage?, Throwable?) -> Unit) {
+        io {
+            var captured: Session? = null
+            try {
+                captured = mediaSession(expectedEpoch)
+                val attachment = uploadMediaAttachment("VIDEO", null, data, expectedEpoch, captured)
                 val message = JSONObject()
                     .put("isLive", false)
                     .put("detectShare", false)
                     .put("elements", JSONArray())
                     .put("cid", cid)
-                    .put("attaches", JSONArray().put(JSONObject().put("videoType", 0).put("_type", "VIDEO").put("token", token)))
+                    .put("attaches", JSONArray().put(attachment))
                 if (caption.isNotEmpty()) message.put("text", caption)
-                onResult(send(chatId, message), null)
+                onResult(sendPickedMedia(chatId, message, expectedEpoch, captured, replyId), null)
             } catch (e: Throwable) {
                 MaxLog.e("sendVideo failed", e)
                 onResult(null, e)
+            } finally {
+                captured?.let(::unpinSession)
             }
         }
     }
@@ -2003,24 +3317,23 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
      * Фото: адрес загрузки (опкод 80), загрузка через ядро, токен из ответа CDN, затем
      * сообщение с вложением PHOTO. Схема сверена с Komet (file_uploader.dart).
      */
-    fun sendPhoto(chatId: Long, data: ByteArray, caption: String, cid: Long = -System.currentTimeMillis(), onResult: (MaxMessage?, Throwable?) -> Unit) {
+    fun sendPhoto(chatId: Long, data: ByteArray, caption: String, cid: Long = -System.currentTimeMillis(),
+                  expectedEpoch: Long? = null, replyId: Long? = null, onResult: (MaxMessage?, Throwable?) -> Unit) {
         io {
+            var captured: Session? = null
             try {
-                val urlAnswer = JSONObject(request(OP_PHOTO_UPLOAD, JSONObject().put("count", 1)))
-                val url = urlAnswer.optString("url", "").ifEmpty { throw IllegalStateException("сервер не выдал адрес загрузки") }
-                val live = session ?: throw IllegalStateException("нет соединения с MAX")
-                val result = live.blocking.uploadPhoto(url, data, "photo.jpg")
-                if (result.status != 200) throw IllegalStateException("фото не загрузилось: ${result.status}")
-                val token = photoToken(String(result.body, Charsets.UTF_8))
-                    ?: throw IllegalStateException("сервер не вернул токен фото")
+                captured = mediaSession(expectedEpoch)
+                val attachment = uploadMediaAttachment("PHOTO", null, data, expectedEpoch, captured)
                 val message = JSONObject()
                     .put("cid", cid)
-                    .put("attaches", JSONArray().put(JSONObject().put("_type", "PHOTO").put("photoToken", token)))
+                    .put("attaches", JSONArray().put(attachment))
                 if (caption.isNotEmpty()) message.put("text", caption)
-                onResult(send(chatId, message), null)
+                onResult(sendPickedMedia(chatId, message, expectedEpoch, captured, replyId), null)
             } catch (e: Throwable) {
                 MaxLog.e("sendPhoto failed", e)
                 onResult(null, e)
+            } finally {
+                captured?.let(::unpinSession)
             }
         }
     }
@@ -2036,32 +3349,28 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
         }
         found ?: json.optString("photoToken", "").ifEmpty { null }
     } catch (e: Throwable) {
-        MaxLog.e("ответ CDN на фото не разобран: $body", e)
+        MaxLog.e("ответ CDN на фото не разобран", e)
         null
     }
 
     /** Файл: адрес загрузки (опкод 87 → url, fileId, token), загрузка, сообщение FILE. */
-    fun sendFile(chatId: Long, data: ByteArray, name: String, cid: Long = -System.currentTimeMillis(), onResult: (MaxMessage?, Throwable?) -> Unit) {
+    fun sendFile(chatId: Long, data: ByteArray, name: String, cid: Long = -System.currentTimeMillis(),
+                 expectedEpoch: Long? = null, caption: String = "", replyId: Long? = null, onResult: (MaxMessage?, Throwable?) -> Unit) {
         io {
+            var captured: Session? = null
             try {
-                val answer = JSONObject(request(OP_FILE_UPLOAD, JSONObject().put("count", 1)))
-                val info = answer.optJSONArray("info")?.optJSONObject(0)
-                    ?: throw IllegalStateException("сервер не выдал адрес загрузки")
-                val url = info.optString("url", "")
-                val fileId = info.optLong("fileId", 0L)
-                val token = info.optString("token", "")
-                val live = session ?: throw IllegalStateException("нет соединения с MAX")
-                val result = live.blocking.uploadFile(url, data, name)
-                if (result.status != 200) throw IllegalStateException("файл не загрузился: ${result.status}")
-                val attach = JSONObject().put("_type", "FILE")
-                if (token.isNotEmpty()) attach.put("token", token) else attach.put("fileId", fileId)
+                captured = mediaSession(expectedEpoch)
+                val attach = uploadMediaAttachment("FILE", name, data, expectedEpoch, captured)
                 val message = JSONObject()
                     .put("cid", cid)
                     .put("attaches", JSONArray().put(attach))
-                onResult(send(chatId, message), null)
+                if (caption.isNotEmpty()) message.put("text", caption)
+                onResult(sendPickedMedia(chatId, message, expectedEpoch, captured, replyId), null)
             } catch (e: Throwable) {
                 MaxLog.e("sendFile failed", e)
                 onResult(null, e)
+            } finally {
+                captured?.let(::unpinSession)
             }
         }
     }
@@ -2074,21 +3383,7 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
     fun sendVoice(chatId: Long, data: ByteArray, durationMs: Long, wave: ByteArray, onResult: (MaxMessage?, Throwable?) -> Unit) {
         io {
             try {
-                val answer = JSONObject(request(OP_VIDEO_UPLOAD, JSONObject().put("uploaderType", 1).put("type", 2).put("count", 1)))
-                val info = answer.optJSONArray("info")?.optJSONObject(0)
-                    ?: throw IllegalStateException("сервер не выдал адрес загрузки")
-                val url = info.optString("url", "")
-                val token = info.optString("token", "")
-                if (url.isEmpty() || token.isEmpty()) throw IllegalStateException("сервер не выдал адрес загрузки")
-                val body = uploadVoice(url, data)
-                if (body.contains("error_msg") || body.contains("error_code")) {
-                    throw IllegalStateException("сервер отклонил голосовое: ${body.take(200)}")
-                }
-                val attach = JSONObject()
-                    .put("duration", durationMs)
-                    .put("_type", "AUDIO")
-                    .put("wave", JSONObject().put("\$bin", Base64.encodeToString(wave, Base64.NO_WRAP)))
-                    .put("token", token)
+                val attach = uploadMediaAttachment("AUDIO", null, data, null, null, durationMs, wave)
                 val message = JSONObject()
                     .put("isLive", false)
                     .put("detectShare", false)
@@ -2221,24 +3516,31 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
         if (isNew && !message.isOutgoing && openChatId != chatId && !isMuted(chatId)) MaxNotifier.show(chatId, message)
     }
 
-    private fun startPushLoop(live: Session) {
+    private fun startPushLoop(live: Session, epoch: Long, generation: Long) {
         pushJob?.cancel()
         pushJob = scope.launch {
             try {
-                live.pushes().collect { push -> handlePush(push.opcode, push.json) }
+                live.pushes().collect { push ->
+                    if (!authRetirementPending && session === live && physicalGeneration == generation && accountEpoch == epoch) {
+                        handlePush(push.opcode, push.json, live, generation, epoch)
+                    }
+                }
             } catch (e: Throwable) {
                 MaxLog.e("цикл пушей остановлен", e)
             }
         }
     }
 
-    private fun handlePush(opcode: Int, json: String) {
+    private fun handlePush(opcode: Int, json: String, live: Session, generation: Long, epoch: Long) {
         try {
             val body = JSONObject(json)
             val chatId = body.optLong("chatId", 0L)
             when (opcode) {
                 159 -> applyProfile(body)
-                PUSH_MESSAGE -> MaxMessage.parse(body.optJSONObject("message"))?.let { onIncoming(chatId, it) }
+                PUSH_MESSAGE -> MaxMessage.parse(body.optJSONObject("message"))?.let {
+                    correlateTextOutboxPush(chatId, it, live, generation, epoch)
+                    if (it.scheduledAt?.let { time -> time > System.currentTimeMillis() } != true) onIncoming(chatId, it)
+                }
                 PUSH_TYPING -> {
                     val userId = body.optLong("userId", 0L)
                     if (userId != 0L && userId != MaxStore.accountId) {
@@ -2287,7 +3589,11 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
                     val id = if (chatId != 0L) chatId else body.optJSONObject("chat")?.optLong("id", 0L) ?: 0L
                     val raw = body.optJSONArray("messageIds") ?: return
                     val ids = (0 until raw.length()).mapNotNull { raw.optString(it, "").toLongOrNull() }
-                    forEachListener { it.onMessagesDeleted(id, ids) }
+                    val namespace = synchronized(authAdmissionLock) {
+                        if (!isCurrentLogin(live, generation, epoch)) return
+                        MaxAuthRuntime.namespace
+                    }
+                    publishDeletedMessages(id, ids, epoch, MaxCache.capture(namespace))
                 }
             }
         } catch (e: Throwable) {

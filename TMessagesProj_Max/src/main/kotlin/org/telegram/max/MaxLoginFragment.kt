@@ -13,6 +13,7 @@ import android.widget.TextView
 import org.telegram.messenger.AndroidUtilities
 import org.telegram.messenger.MaxSection
 import org.telegram.ui.ActionBar.ActionBar
+import org.telegram.ui.ActionBar.AlertDialog
 import org.telegram.ui.ActionBar.BaseFragment
 import org.telegram.ui.ActionBar.Theme
 import org.telegram.ui.Components.LayoutHelper
@@ -21,7 +22,12 @@ import org.telegram.ui.Components.LayoutHelper
  * Вход в MAX: номер телефона, затем код из сообщения. Если аккаунта на номере ещё нет,
  * сервер вместо входа отдаёт токен регистрации, и экран просит имя — это третий шаг.
  */
-class MaxLoginFragment(private val fromTab: Boolean = false) : BaseFragment() {
+class MaxLoginFragment(private val fromTab: Boolean = false, pendingChatId: Long? = null) : BaseFragment() {
+
+    private var pendingChatId: Long? = pendingChatId
+    private var pendingAccount: Long? = null
+    private var pendingNamespace: String? = null
+    private var initialAuthSeen = false
 
     private lateinit var input: EditText
     private lateinit var lastNameInput: EditText
@@ -30,6 +36,18 @@ class MaxLoginFragment(private val fromTab: Boolean = false) : BaseFragment() {
     private lateinit var status: TextView
     private lateinit var diag: TextView
     private lateinit var connection: TextView
+    private lateinit var retirementNotice: TextView
+    private lateinit var retirementButton: TextView
+    private lateinit var restartCode: TextView
+    private var destroyed = false
+    private var authBlocked = true
+    private var authCheck = 0
+    private var retirementBusy = false
+    private var retirementOperation = 0
+    private var reconnectable = false
+    private var connectOperation = 0
+    private var connecting = false
+    private var authFormOperation = 0
 
     /** Результат внешней проверки; null — ещё не пришёл или не удался. */
     private var ipLine: String? = null
@@ -44,7 +62,10 @@ class MaxLoginFragment(private val fromTab: Boolean = false) : BaseFragment() {
     /** Из вкладки главного экрана — просто возвращаемся: вкладка сама покажет чаты. */
     private fun onLoggedIn() {
         MaxSection.notifyUnreadChanged()
-        if (fromTab) finishFragment() else presentFragment(MaxDialogsFragment(), true)
+        val target = pendingChatId
+        pendingChatId = null
+        if (target != null) presentFragment(MaxChatFragment(target), true)
+        else if (fromTab) finishFragment() else presentFragment(MaxDialogsFragment(), true)
     }
 
     override fun createView(context: Context): View {
@@ -71,6 +92,23 @@ class MaxLoginFragment(private val fromTab: Boolean = false) : BaseFragment() {
         connection.text = "Проверяем подключение…"
         connection.setOnClickListener { checkIp() }
         column.addView(connection, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0f, 0f, 0f, 20f))
+
+        retirementNotice = TextView(context).apply {
+            setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 15f)
+            setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText))
+            visibility = View.GONE
+        }
+        column.addView(retirementNotice, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT))
+        retirementButton = TextView(context).apply {
+            text = "Завершить выход"
+            contentDescription = text
+            setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 15f)
+            setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText2))
+            setPadding(0, AndroidUtilities.dp(12f), 0, AndroidUtilities.dp(12f))
+            visibility = View.GONE
+            setOnClickListener { confirmRetirement() }
+        }
+        column.addView(retirementButton, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT))
 
         hint = TextView(context)
         hint.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 15f)
@@ -112,6 +150,16 @@ class MaxLoginFragment(private val fromTab: Boolean = false) : BaseFragment() {
         button.setOnClickListener { onButtonClick() }
         column.addView(button, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0f, 24f, 0f, 0f))
 
+        restartCode = TextView(context).apply {
+            text = "Запросить новый код"
+            setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 15f)
+            setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText2))
+            setPadding(0, AndroidUtilities.dp(12f), 0, AndroidUtilities.dp(12f))
+            visibility = View.GONE
+            setOnClickListener { resetPhoneStep() }
+        }
+        column.addView(restartCode, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT))
+
         status = TextView(context)
         status.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 14f)
         status.setTextColor(Theme.getColor(Theme.key_text_RedRegular))
@@ -133,8 +181,76 @@ class MaxLoginFragment(private val fromTab: Boolean = false) : BaseFragment() {
         root.addView(column, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.TOP))
         fragmentView = root
         checkIp()
-        connect()
+        checkAuthState { if (!authBlocked) connect() }
         return root
+    }
+
+    override fun onFragmentDestroy() {
+        destroyed = true
+        authCheck++
+        retirementOperation++
+        connectOperation++
+        authFormOperation++
+        super.onFragmentDestroy()
+    }
+
+    private fun checkAuthState(done: () -> Unit = {}) {
+        if (destroyed) return
+        val operation = ++authCheck
+        button.isEnabled = false
+        MaxClient.readAuthState { state -> AndroidUtilities.runOnUIThread {
+            if (destroyed || operation != authCheck) return@runOnUIThread
+            if (!initialAuthSeen) {
+                initialAuthSeen = true
+                if (state.canReconnect && state.accountId != null && !state.namespace.isNullOrBlank()) {
+                    pendingAccount = state.accountId
+                    pendingNamespace = state.namespace
+                } else pendingChatId = null
+            } else if (pendingChatId != null && (!state.canReconnect || state.accountId != pendingAccount || state.namespace != pendingNamespace)) {
+                pendingChatId = null
+            }
+            authBlocked = state.phase == MaxAuthOwnershipPhase.BLOCKED || state.phase == MaxAuthOwnershipPhase.RETIREMENT_REQUIRED || state.phase == MaxAuthOwnershipPhase.UNINITIALIZED
+            reconnectable = !authBlocked && state.canReconnect
+            retirementNotice.visibility = if (authBlocked || reconnectable) View.VISIBLE else View.GONE
+            retirementButton.visibility = if (authBlocked || reconnectable) View.VISIBLE else View.GONE
+            retirementButton.isEnabled = !retirementBusy
+            retirementNotice.text = if (reconnectable) "На этом устройстве сохранён аккаунт MAX."
+            else if (state.phase == MaxAuthOwnershipPhase.RETIREMENT_REQUIRED)
+                "Предыдущий выход не завершён. Завершите выход, чтобы продолжить вход."
+            else "Не удалось прочитать данные входа. Для продолжения завершите локальный вход."
+            done()
+        } }
+    }
+
+    private fun confirmRetirement() {
+        if (destroyed || retirementBusy || (!authBlocked && !reconnectable)) return
+        val context = parentActivity ?: return
+        showDialog(AlertDialog.Builder(context).setTitle("Завершить выход?")
+            .setMessage("Аккаунт MAX будет отключён на этом устройстве. Telegram это не затронет.")
+            .setPositiveButton("Завершить выход") { _, _ -> finishRetirement() }
+            .setNegativeButton("Отмена", null).create())
+    }
+
+    private fun finishRetirement() {
+        if (destroyed || retirementBusy || (!authBlocked && !reconnectable)) return
+        pendingChatId = null
+        connectOperation++
+        authFormOperation++
+        busy = false
+        connecting = false
+        retirementBusy = true
+        retirementButton.isEnabled = false
+        val operation = ++retirementOperation
+        MaxClient.finishAuthRetirement { error -> AndroidUtilities.runOnUIThread {
+            if (destroyed || operation != retirementOperation) return@runOnUIThread
+            retirementBusy = false
+            retirementButton.isEnabled = true
+            if (error != null) status.text = "Не удалось завершить выход. Попробуйте ещё раз."
+            else {
+                status.text = ""
+                checkAuthState { if (!authBlocked) connect() }
+            }
+        } }
     }
 
     /**
@@ -142,35 +258,60 @@ class MaxLoginFragment(private val fromTab: Boolean = false) : BaseFragment() {
      * запрос кода, ни вход, а пользователь должен видеть, что идёт подключение.
      */
     private fun connect() {
+        if (destroyed || authBlocked || retirementBusy || connecting) return
+        val operation = ++connectOperation
+        val resuming = reconnectable
+        val originEpoch = MaxClient.accountEpoch
+        val origin = MaxAuthRuntime.cachedView()
+        connecting = true
         hint.text = "Подключаемся к MAX…"
         button.isEnabled = false
         MaxClient.start { error ->
             AndroidUtilities.runOnUIThread {
-                button.isEnabled = true
-                showDiagnostics()
-                showConnection()
-                if (step == STEP_PHONE) {
-                    hint.text = PHONE_HINT
-                }
-                if (error != null) {
-                    status.text = "Не удалось подключиться: " + MaxLog.describe(error)
+                if (destroyed || operation != connectOperation || MaxClient.accountEpoch != originEpoch) return@runOnUIThread
+                checkAuthState {
+                    if (destroyed || operation != connectOperation || MaxClient.accountEpoch != originEpoch) return@checkAuthState
+                    connecting = false
+                    if (!authBlocked) {
+                        button.isEnabled = true
+                        showDiagnostics()
+                        showConnection()
+                        if (resuming || reconnectable) {
+                            val current = MaxAuthRuntime.cachedView()
+                            val matches = current?.canReconnect == true && current.accountId != null && !current.namespace.isNullOrBlank() &&
+                                (origin?.namespace == null || origin.namespace == current.namespace && origin.accountId == current.accountId)
+                            if (error == null && matches) onLoggedIn()
+                            else {
+                                hint.text = "Не удалось подключить сохранённый аккаунт."
+                                status.text = "Проверьте подключение и попробуйте ещё раз."
+                                button.text = "Повторить подключение"
+                            }
+                        } else {
+                            if (step == STEP_PHONE) hint.text = PHONE_HINT
+                            if (error != null) status.text = "Не удалось подключиться: " + MaxLog.describe(error)
+                        }
+                    }
                 }
             }
         }
     }
 
     private fun onButtonClick() {
-        if (busy) return
+        if (destroyed || busy || authBlocked || retirementBusy) return
+        if (reconnectable) { connect(); return }
         // Пароль берём как есть: пробелы по краям могут быть его частью.
         val value = if (step == STEP_PASSWORD) input.text.toString() else input.text.toString().trim()
         if (value.isEmpty()) return
         busy = true
+        val operation = ++authFormOperation
+        val originEpoch = MaxClient.accountEpoch
         status.text = ""
         button.text = "Подождите…"
 
         when (step) {
             STEP_PHONE -> MaxClient.requestCode(value) { token, error ->
                 AndroidUtilities.runOnUIThread {
+                    if (destroyed || operation != authFormOperation || MaxClient.accountEpoch != originEpoch) return@runOnUIThread
                     busy = false
                     if (token == null) {
                         fail(error)
@@ -179,6 +320,7 @@ class MaxLoginFragment(private val fromTab: Boolean = false) : BaseFragment() {
                     showDiagnostics()
                     tempToken = token
                     step = STEP_CODE
+                    restartCode.visibility = View.VISIBLE
                     hint.text = "Код отправлен. Он приходит сообщением, а если MAX уже\n" +
                         "стоит на этом номере — внутрь него"
                     input.setText("")
@@ -197,6 +339,7 @@ class MaxLoginFragment(private val fromTab: Boolean = false) : BaseFragment() {
                 }
                 MaxClient.verifyCode(value, pending) { error ->
                 AndroidUtilities.runOnUIThread {
+                    if (destroyed || operation != authFormOperation || MaxClient.accountEpoch != originEpoch) return@runOnUIThread
                     busy = false
                     if (error is PasswordRequired) {
                         // На аккаунте облачный пароль: код верный, остаётся ввести пароль.
@@ -218,13 +361,14 @@ class MaxLoginFragment(private val fromTab: Boolean = false) : BaseFragment() {
                         fail(error)
                         return@runOnUIThread
                     }
-                    onLoggedIn()
+                    if (confirmedAccount()) onLoggedIn() else fail(IllegalStateException("Вход не завершён"))
                     }
                 }
             }
 
             STEP_PASSWORD -> MaxClient.checkPassword(value) { error ->
                 AndroidUtilities.runOnUIThread {
+                    if (destroyed || operation != authFormOperation || MaxClient.accountEpoch != originEpoch) return@runOnUIThread
                     busy = false
                     if (error is WrongPassword) {
                         input.setText("")
@@ -235,21 +379,44 @@ class MaxLoginFragment(private val fromTab: Boolean = false) : BaseFragment() {
                         fail(error)
                         return@runOnUIThread
                     }
-                    onLoggedIn()
+                    if (confirmedAccount()) onLoggedIn() else fail(IllegalStateException("Вход не завершён"))
                 }
             }
 
             else -> MaxClient.completeRegistration(value, lastNameInput.text.toString().trim()) { error ->
                 AndroidUtilities.runOnUIThread {
+                    if (destroyed || operation != authFormOperation || MaxClient.accountEpoch != originEpoch) return@runOnUIThread
                     busy = false
                     if (error != null) {
                         fail(error)
                         return@runOnUIThread
                     }
-                    onLoggedIn()
+                    if (confirmedAccount()) onLoggedIn() else fail(IllegalStateException("Вход не завершён"))
                 }
             }
         }
+    }
+
+    private fun confirmedAccount(): Boolean {
+        val state = MaxAuthRuntime.cachedView() ?: return false
+        return state.canReconnect && state.accountId != null && !state.namespace.isNullOrBlank()
+    }
+
+    private fun resetPhoneStep() {
+        if (destroyed || authBlocked || reconnectable || retirementBusy) return
+        authFormOperation++
+        busy = false
+        tempToken = null
+        step = STEP_PHONE
+        input.setText("")
+        input.inputType = InputType.TYPE_CLASS_PHONE
+        input.hint = "+7 999 000 00 00"
+        lastNameInput.setText("")
+        lastNameInput.visibility = View.GONE
+        hint.text = PHONE_HINT
+        status.text = ""
+        button.text = "Получить код"
+        restartCode.visibility = View.GONE
     }
 
     private fun checkIp() {

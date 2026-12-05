@@ -26,8 +26,15 @@ object MaxNative {
 
 /** Логи раздела идут в общий лог приложения, чтобы их было видно в отладочных выгрузках. */
 object MaxLog {
+    private const val TAG = "GramBasMax"
+    private const val LINE = 3_500
+    val isDebuggable: Boolean
+        get() = (org.telegram.messenger.ApplicationLoader.applicationContext?.applicationInfo?.flags ?: 0) and
+            android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
+
     fun i(message: String) {
         FileLog.d("MAX: $message")
+        logcat(android.util.Log.INFO, message)
     }
 
     fun e(message: String, e: Throwable? = null) {
@@ -35,6 +42,25 @@ object MaxLog {
             FileLog.e("MAX: $message", e)
         } else {
             FileLog.e("MAX: $message")
+        }
+        logcat(android.util.Log.ERROR, if (e == null) message else "$message: ${describe(e)}")
+    }
+
+    /**
+     * Дубль в logcat: файл приложения лежит во внутреннем каталоге, с телефона его не
+     * достать (release-сборка не debuggable, run-as не работает), а adb logcat читается
+     * всегда. Строки режем: logcat ограничивает длину записи.
+     */
+    private fun logcat(level: Int, message: String) {
+        if (!isDebuggable) return
+        try {
+            var start = 0
+            while (start < message.length) {
+                val end = minOf(message.length, start + LINE)
+                android.util.Log.println(level, TAG, message.substring(start, end))
+                start = end
+            }
+        } catch (ignored: Throwable) {
         }
     }
 
@@ -65,7 +91,6 @@ object MaxStore {
 
     private const val PREFS = "max_account"
     private const val KEY_TOKEN = "token"
-    private const val KEY_ACCOUNT_ID = "account_id"
     // Новые ключи: прежний deviceId был UUID и уже засветился в неудачных попытках входа.
     // Старый ключ "device_id" не читаем, чтобы все установки получили свежую пару.
     private const val KEY_DEVICE_ID = "device_id_hex"
@@ -75,19 +100,11 @@ object MaxStore {
         get() = ApplicationLoader.applicationContext
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
-    var token: String?
-        get() = prefs.getString(KEY_TOKEN, null)
-        set(value) {
-            val editor = prefs.edit()
-            if (value == null) editor.remove(KEY_TOKEN) else editor.putString(KEY_TOKEN, value)
-            editor.apply()
-        }
+    val token: String?
+        get() = MaxAuthRuntime.token
 
-    var accountId: Long
-        get() = prefs.getLong(KEY_ACCOUNT_ID, 0L)
-        set(value) {
-            prefs.edit().putLong(KEY_ACCOUNT_ID, value).apply()
-        }
+    val accountId: Long
+        get() = MaxAuthRuntime.accountId
 
     /**
      * Идентификатор устройства: 16 hex-символов, в формате Android ID, как у официального
@@ -113,7 +130,4 @@ object MaxStore {
         return generated
     }
 
-    fun clear() {
-        prefs.edit().remove(KEY_TOKEN).remove(KEY_ACCOUNT_ID).apply()
-    }
 }

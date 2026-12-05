@@ -39,6 +39,7 @@ import org.telegram.ui.Components.LayoutHelper
 import org.telegram.ui.Components.RecyclerListView
 import org.telegram.ui.Components.SizeNotifierFrameLayout
 import java.io.ByteArrayOutputStream
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -91,21 +92,44 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
 
     /** Подсвеченное после перехода сообщение — как вспышка в Telegram. */
     private var highlightId = 0L
+    private val jumpState = MaxJumpState()
+    private val selection = MaxMessageSelection()
+    private lateinit var selectionBar: MaxSelectionBar
+    private var selectionBusy = false
 
     private var loading = false
     private var reachedStart = false
     private var refreshingAfterReconnect = false
     private var reconnectRefreshPending = false
     private var destroyed = false
-    private val stickerUrls = HashMap<Long, String>()
+    private val stickerMetadata = HashMap<Long, MaxClient.Sticker>()
     private val loadingStickers = HashSet<Long>()
     private val attachmentRetries = HashMap<Long, () -> Unit>()
+    private val retryableCaptureFiles = HashSet<File>()
 
     /** На что отвечаем (или что правим) — показывается плашкой над полем ввода. */
     private var replyTo: MaxMessage? = null
+    private var scheduledSendBusy = false
+    private var outboxEnqueueBusy = false
+    private var outboxRecoveryBusy = false
+    private var outboxLoadFailed = false
+    private var outboxLoadGeneration = 0L
+    private lateinit var outboxRecoveryBar: TextView
+    private var composerRevision = 0L
     private var editing: MaxMessage? = null
     private val draftAccount = MaxStore.accountId
+    private val accountEpoch = MaxClient.accountEpoch
+    private val reactionOperations = HashMap<Long, Long>()
+    private val botButtonsBusy = HashSet<Triple<Long, Int, Int>>()
+    private var reactionOperationSequence = 0L
     private var draftBeforeEdit = ""
+    private var draftElementsBeforeEdit = org.json.JSONArray()
+    private val mentionRanges = MaxMentionRanges()
+    private lateinit var suggestions: MaxComposerSuggestions
+    private var mentionMembers: List<MaxContact>? = null
+    private var mentionLoading = false
+    private var mentionRequest = 0
+    private var selectingMention = false
 
     /** Пустое поле — на кнопке микрофон: её держат для записи, отпускают для отправки. */
     private var voiceMode = false
@@ -195,6 +219,7 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
     private lateinit var emojiHolder: FrameLayout
     private var emojiView: org.telegram.ui.Components.EmojiView? = null
     private var emojiShown = false
+    private var stickerPanel: MaxStickerPanel? = null
 
     private fun toggleEmoji() = showEmoji(!emojiShown, openKeyboard = emojiShown)
 
@@ -203,6 +228,7 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
         val context = parentActivity ?: return
         emojiShown = show
         if (show) {
+            stickerPanel?.visibility = View.GONE
             if (emojiView == null) {
                 val view = org.telegram.ui.Components.EmojiView(null, false, false, false, context, false, null, null, true, null, false)
                 view.setDelegate(object : org.telegram.ui.Components.EmojiView.EmojiViewDelegate {
@@ -223,6 +249,7 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
                 emojiHolder.addView(view, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT.toFloat()))
                 emojiView = view
             }
+            emojiView?.visibility = View.VISIBLE
             AndroidUtilities.hideKeyboard(input)
             emojiHolder.visibility = View.VISIBLE
             emojiButton.setImageResource(org.telegram.messenger.R.drawable.input_keyboard)
@@ -237,6 +264,10 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
     }
 
     override fun onBackPressed(invoked: Boolean): Boolean {
+        if (selection.count > 0) {
+            if (invoked && !selectionBusy) clearSelection()
+            return false
+        }
         if (emojiShown) {
             if (invoked) showEmoji(false, openKeyboard = false)
             return false
@@ -279,6 +310,7 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
                     }
                     MENU_CLEAR -> confirmClearHistory()
                     MENU_DELETE_CHAT -> confirmDeleteChat()
+                    MENU_SCHEDULED -> presentFragment(MaxScheduledFragment(chatId))
                     MENU_OPEN_SEARCH -> {
                         searchItem.visibility = View.VISIBLE
                         searchItem.openSearch(true)
@@ -310,6 +342,7 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
         // Как в Telegram: в шапке только круглое «⋮», поиск — пунктом меню.
         val more = menu.addItem(MENU_MORE, org.telegram.messenger.R.drawable.ic_ab_other)
         more.addSubItem(MENU_OPEN_SEARCH, org.telegram.messenger.R.drawable.msg_search, "Поиск")
+        more.addSubItem(MENU_SCHEDULED, org.telegram.messenger.R.drawable.msg_search, "Отложенные сообщения")
         muteItem = more.addSubItem(MENU_MUTE, org.telegram.messenger.R.drawable.msg_mute, "Без звука")
         more.addSubItem(MENU_CLEAR, org.telegram.messenger.R.drawable.msg_clear, "Очистить историю")
         if (chat.isDialog) more.addSubItem(MENU_DELETE_CHAT, org.telegram.messenger.R.drawable.msg_delete, "Удалить чат")
@@ -358,13 +391,14 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
         })
         listView.setOnItemClickListener(RecyclerListView.OnItemClickListener { _, position ->
             val message = rows.getOrNull(position) as? MaxMessage ?: return@OnItemClickListener
-            openAttach(message)
+            if (selection.count > 0) toggleSelection(message) else openAttach(message)
         })
         listView.setOnItemLongClickListener(RecyclerListView.OnItemLongClickListener { view, position ->
             val message = rows.getOrNull(position) as? MaxMessage ?: return@OnItemLongClickListener false
-            showActions(message, view)
+            if (selection.count > 0) toggleSelection(message) else showActions(message, view)
             true
         })
+        listView.addOnItemTouchListener(SelectionTouch(context))
         listView.addOnItemTouchListener(SwipeToReply(context))
         listHolder.addView(listView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT.toFloat()))
 
@@ -386,6 +420,10 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
         bottomStack.orientation = LinearLayout.VERTICAL
         bottomStack.setPadding(AndroidUtilities.dp(8f), 0, AndroidUtilities.dp(8f), AndroidUtilities.dp(8f))
         bottomStack.addView(createGoDown(context), LayoutHelper.createLinear(46, 46, Gravity.END, 0, 0, 0, 8))
+        outboxRecoveryBar = createOutboxRecoveryBar(context)
+        bottomStack.addView(outboxRecoveryBar, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0f, 0f, 0f, 6f))
+        suggestions = MaxComposerSuggestions(context) { suggestion -> selectMention(suggestion) }
+        bottomStack.addView(suggestions, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT))
         bottomStack.addView(createReplyBar(context), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0f, 0f, 0f, 6f))
         inputPanel = createInput(context)
         bottomStack.addView(inputPanel, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT))
@@ -406,11 +444,17 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
         root.addView(bottomStack, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT.toFloat(), Gravity.BOTTOM, 0f, 0f, 0f, 0f))
 
         root.addView(actionBar, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT.toFloat(), Gravity.TOP, 0f, 0f, 0f, 0f))
+        selectionBar = MaxSelectionBar(context, { if (!selectionBusy) clearSelection() }, { copySelection() }, { forwardSelection() }, { confirmDeleteSelection() })
+        selectionBar.visibility = View.GONE
+        val selectionParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ActionBar.getCurrentActionBarHeight(), Gravity.TOP)
+        selectionParams.topMargin = if (actionBar.occupyStatusBar) AndroidUtilities.statusBarHeight else 0
+        root.addView(selectionBar, selectionParams)
 
         fragmentView = root
         updateHeader()
         updateMuteItem()
         loadHistory()
+        refreshTextOutbox()
         if (chat.isDialog && !chat.isSaved) MaxClient.refreshPresence(listOf(chat.peerId))
         MaxAudio.onChanged = { AndroidUtilities.runOnUIThread { adapter.notifyDataSetChanged() } }
         MaxVoice.onChanged = { adapter.notifyDataSetChanged() }
@@ -676,33 +720,59 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
      * историю вверх, пока не дойдём до его времени (не больше 20 страниц).
      */
     private fun jumpTo(messageId: Long, time: Long, attempts: Int = 20) {
+        val previous = highlightId
+        if (previous != 0L && previous != messageId) {
+            highlightId = 0L
+            val index = rows.indexOfFirst { it is MaxMessage && it.id == previous }
+            if (index >= 0) adapter.notifyItemChanged(index)
+        }
+        continueJump(messageId, time, attempts, jumpState.begin(messageId))
+    }
+
+    private fun continueJump(messageId: Long, time: Long, attempts: Int, token: Long) {
+        if (destroyed || !jumpState.isCurrent(token)) return
         val index = rows.indexOfFirst { it is MaxMessage && it.id == messageId }
         if (index >= 0) {
             highlightId = messageId
             layoutManager.scrollToPositionWithOffset(index, listView.height / 3)
             adapter.notifyItemChanged(index)
             AndroidUtilities.runOnUIThread({
+                if (destroyed || !jumpState.isCurrent(token)) return@runOnUIThread
                 highlightId = 0L
                 val now = rows.indexOfFirst { it is MaxMessage && it.id == messageId }
                 if (now >= 0) adapter.notifyItemChanged(now)
+                jumpState.complete(token)
             }, 1_500L)
             return
         }
         if (reachedStart || attempts <= 0 || messages.isEmpty() || loading) {
-            if (loading && attempts > 0) AndroidUtilities.runOnUIThread({ jumpTo(messageId, time, attempts - 1) }, 300L)
-            else toast("Сообщение не найдено в истории")
+            if (loading && attempts > 0) AndroidUtilities.runOnUIThread({ continueJump(messageId, time, attempts - 1, token) }, 300L)
+            else {
+                jumpState.complete(token)
+                toast("Сообщение не найдено в истории")
+            }
+            return
+        }
+        if (messages.first().time < time) {
+            jumpState.complete(token)
+            toast("Сообщение не найдено в истории")
             return
         }
         loading = true
         MaxClient.loadHistory(chatId, messages.first().time, PAGE) { list, _ ->
             AndroidUtilities.runOnUIThread {
                 loading = false
-                if (list == null) return@runOnUIThread
+                if (destroyed || !jumpState.isCurrent(token)) return@runOnUIThread
+                if (list == null) {
+                    jumpState.complete(token)
+                    toast("Не удалось загрузить сообщение")
+                    return@runOnUIThread
+                }
                 val before = messages.size
                 merge(list)
                 if (messages.size == before) reachedStart = true
                 rebuild(scrollToEnd = false)
-                jumpTo(messageId, time, attempts - 1)
+                continueJump(messageId, time, attempts - 1, token)
             }
         }
     }
@@ -765,7 +835,12 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
         pill.minimumHeight = AndroidUtilities.dp(46f)
         panel.addView(pill, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, Gravity.BOTTOM, 6, 0, 6, 0))
 
-        input = EditText(context)
+        input = object : EditText(context) {
+            override fun onSelectionChanged(selStart: Int, selEnd: Int) {
+                super.onSelectionChanged(selStart, selEnd)
+                if (::input.isInitialized && !selectingMention) updateMentionSuggestions()
+            }
+        }
         input.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 18f)
         input.setTextColor(Theme.getColor(Theme.key_chat_messagePanelText))
         input.setHintTextColor(Theme.getColor(Theme.key_chat_messagePanelHint))
@@ -779,11 +854,15 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
         input.setSelection(input.length())
         input.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                composerRevision++
+                mentionRanges.edited(start, before, count)
+            }
             override fun afterTextChanged(s: Editable?) {
                 updateSendButton()
                 if (editing == null) MaxDrafts.set(draftAccount, chatId, s?.toString().orEmpty())
                 if (!s.isNullOrBlank() && editing == null) MaxClient.sendTyping(chatId)
+                if (!selectingMention) updateMentionSuggestions()
             }
         })
         pill.addView(input, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT.toFloat(), Gravity.CENTER_VERTICAL, 34f, 0f, 0f, 0f))
@@ -826,6 +905,10 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
         sendGlass = MaxGlass.chatBottom(sendButton, 23f)
         sendButton.background = sendGlass
         sendButton.setOnClickListener { onSendButton() }
+        sendButton.setOnLongClickListener {
+            if (outboxEnqueueBusy || voiceMode || MaxRecorder.isRecording || editing != null || input.text.isNullOrBlank()) false
+            else { chooseScheduledTime(); true }
+        }
         sendButton.setOnTouchListener { _, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
@@ -882,8 +965,8 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
             if (mic) Theme.getColor(Theme.key_chat_messagePanelIcons) else 0xffffffff.toInt(),
             android.graphics.PorterDuff.Mode.SRC_IN
         )
-        sendButton.alpha = 1f
-        sendButton.isEnabled = true
+        sendButton.alpha = if (outboxEnqueueBusy && !mic) 0.5f else 1f
+        sendButton.isEnabled = !outboxEnqueueBusy || mic
     }
 
     private val recordTicker = object : Runnable {
@@ -945,21 +1028,63 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
     }
 
     private fun sendRecordedVoice(result: MaxRecorder.Result) {
-        val local = MaxMessage(0L, -System.currentTimeMillis(), MaxStore.accountId, "", System.currentTimeMillis(), "Голосовое сообщение", false)
-        local.pending = true
-        merge(listOf(local))
-        rebuild(scrollToEnd = true)
-        Thread {
-            val bytes = try {
-                result.file.readBytes()
-            } catch (e: Throwable) {
-                replaceLocal(local, null, e)
-                return@Thread
-            } finally {
-                result.file.delete()
+        val reply = replyTo
+        val epoch = accountEpoch
+        val item = MaxClient.PickedMedia("AUDIO", result.file.name, result.durationMs, result.wave) {
+            result.file.inputStream()
+        }
+        enqueueCapturedMedia(item, reply, epoch, result.file)
+    }
+
+    private fun enqueueCapturedMedia(
+        item: MaxClient.PickedMedia,
+        reply: MaxMessage?,
+        epoch: Long,
+        sourceFile: File?,
+    ) {
+        if (!selectionCallbackValid() || epoch != MaxClient.accountEpoch) {
+            sourceFile?.delete()
+            return
+        }
+        sourceFile?.let(retryableCaptureFiles::remove)
+        MaxClient.enqueuePickedMedia(chatId, epoch, listOf(item), "", reply?.id) { records, error ->
+            AndroidUtilities.runOnUIThread {
+                if (!selectionCallbackValid() || epoch != MaxClient.accountEpoch) {
+                    sourceFile?.delete()
+                    sourceFile?.let(retryableCaptureFiles::remove)
+                    return@runOnUIThread
+                }
+                if (error == null && !records.isNullOrEmpty()) {
+                    if (reply != null && replyTo === reply) clearReply()
+                    sourceFile?.delete()
+                    sourceFile?.let(retryableCaptureFiles::remove)
+                    records.forEach(::addOutboxRecord)
+                    rebuild(scrollToEnd = true)
+                    refreshTextOutbox()
+                    return@runOnUIThread
+                }
+                sourceFile?.let(retryableCaptureFiles::add)
+                val context = parentActivity ?: return@runOnUIThread
+                val dialog = AlertDialog.Builder(context)
+                    .setTitle("Не удалось сохранить вложение")
+                    .setMessage(MaxLog.describe(error))
+                    .setPositiveButton("Повторить") { _, _ ->
+                        enqueueCapturedMedia(item, reply, epoch, sourceFile)
+                    }
+                    .setNegativeButton("Удалить") { _, _ ->
+                        sourceFile?.delete()
+                        sourceFile?.let(retryableCaptureFiles::remove)
+                    }
+                    .create()
+                fun showFailure(): Boolean {
+                    if (!selectionCallbackValid() || showDialog(dialog) == null) return false
+                    dialog.setCanceledOnTouchOutside(false)
+                    dialog.setCancelable(false)
+                    return true
+                }
+                if (!showFailure()) AndroidUtilities.runOnUIThread({ showFailure() }, 400L)
             }
-            MaxClient.sendVoice(chatId, bytes, result.durationMs, result.wave) { sent, error -> replaceLocal(local, sent, error) }
-        }.start()
+        }
     }
 
     override fun onRequestPermissionsResultFragment(requestCode: Int, permissions: Array<String>?, grantResults: IntArray?) {
@@ -988,13 +1113,21 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
     }
 
     private fun startEdit(message: MaxMessage) {
+        if ((0 until message.elements.length()).any { message.elements.optJSONObject(it)?.optString("type") != "USER_MENTION" }) {
+            toast("Редактирование сообщений с форматированием пока недоступно")
+            return
+        }
         replyTo = null
-        if (editing == null) draftBeforeEdit = input.text.toString()
+        if (editing == null) {
+            draftBeforeEdit = input.text.toString()
+            draftElementsBeforeEdit = mentionRanges.elements(draftBeforeEdit)
+        }
         editing = message
         replyTitle.text = "Редактирование"
         replyText.text = message.text
         replyBar.visibility = View.VISIBLE
         input.setText(message.text)
+        mentionRanges.restore(message.elements, message.text)
         input.setSelection(input.text.length)
         input.requestFocus()
         AndroidUtilities.showKeyboard(input)
@@ -1005,7 +1138,10 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
         replyTo = null
         editing = null
         replyBar.visibility = View.GONE
-        if (wasEditing) input.setText(draftBeforeEdit)
+        if (wasEditing) {
+            input.setText(draftBeforeEdit)
+            mentionRanges.restore(draftElementsBeforeEdit, draftBeforeEdit)
+        }
     }
 
     // ---- жизненный цикл ----
@@ -1017,10 +1153,15 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
 
     override fun onFragmentDestroy() {
         destroyed = true
+        retryableCaptureFiles.forEach { it.delete() }
+        retryableCaptureFiles.clear()
+        mentionRequest++
+        stickerPanel?.destroy()
+        selection.clear()
         MaxGlass.detach()
         MaxClient.removeListener(this)
-        MaxClient.subscribeChat(chatId, false)
-        if (MaxClient.openChatId == chatId) MaxClient.openChatId = null
+        MaxClient.subscribeChat(chatId, false, accountEpoch)
+        if (MaxClient.accountEpoch == accountEpoch && MaxClient.openChatId == chatId) MaxClient.openChatId = null
         AndroidUtilities.cancelRunOnUIThread(headerTicker)
         MaxAudio.stop()
         MaxAudio.onChanged = null
@@ -1032,12 +1173,16 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
 
     override fun onResume() {
         super.onResume()
+        if (!selectionCallbackValid()) {
+            finishFragment()
+            return
+        }
         if (chatId in MaxClient.leftChats) {
             finishFragment()
             return
         }
         MaxClient.openChatId = chatId
-        MaxClient.subscribeChat(chatId, true)
+        MaxClient.subscribeChat(chatId, true, accountEpoch)
         MaxNotifier.clear(chatId)
         markRead()
         updateHeader()
@@ -1047,7 +1192,7 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
     override fun onPause() {
         if (::input.isInitialized && editing == null) MaxDrafts.set(draftAccount, chatId, input.text.toString())
         super.onPause()
-        if (MaxClient.openChatId == chatId) MaxClient.openChatId = null
+        if (MaxClient.accountEpoch == accountEpoch && MaxClient.openChatId == chatId) MaxClient.openChatId = null
     }
 
     // ---- история ----
@@ -1063,6 +1208,7 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
         loading = true
         MaxClient.loadHistory(chatId, null, PAGE) { list, error ->
             AndroidUtilities.runOnUIThread {
+                if (!selectionCallbackValid()) return@runOnUIThread
                 loading = false
                 if (error != null || list == null) {
                     // Нового диалога на сервере ещё нет — это не ошибка, просто пусто.
@@ -1078,12 +1224,108 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
         }
     }
 
+    private fun createOutboxRecoveryBar(context: Context): TextView = TextView(context).apply {
+        text = "Отправка приостановлена · Возобновить"
+        contentDescription = "Отправка приостановлена. Возобновить отправку"
+        setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 14f)
+        setTextColor(Theme.getColor(Theme.key_chat_topPanelMessage))
+        gravity = Gravity.CENTER
+        minHeight = AndroidUtilities.dp(48f)
+        setPadding(AndroidUtilities.dp(16f), AndroidUtilities.dp(8f), AndroidUtilities.dp(16f), AndroidUtilities.dp(8f))
+        background = MaxGlass.chatBottom(this, 18f)
+        visibility = View.GONE
+        setOnClickListener { if (outboxLoadFailed) refreshTextOutbox() else confirmOutboxRecovery() }
+    }
+
+    private fun confirmOutboxRecovery() {
+        if (outboxRecoveryBusy || !selectionCallbackValid()) return
+        val context = parentActivity ?: return
+        showDialog(AlertDialog.Builder(context)
+            .setTitle("Возобновить отправку?")
+            .setMessage("Сохранённые сообщения, которые ещё не отправлялись, продолжат отправляться. Сообщения с неподтверждённой доставкой не будут отправлены повторно.")
+            .setPositiveButton("Возобновить") { _, _ ->
+                if (!selectionCallbackValid() || outboxRecoveryBusy) return@setPositiveButton
+                outboxRecoveryBusy = true
+                outboxRecoveryBar.isEnabled = false
+                MaxClient.recoverTextOutbox(accountEpoch) { error -> AndroidUtilities.runOnUIThread {
+                    if (!selectionCallbackValid()) return@runOnUIThread
+                    outboxRecoveryBusy = false
+                    outboxRecoveryBar.isEnabled = true
+                    if (error != null) toast("Не удалось возобновить отправку: " + MaxLog.describe(error))
+                    refreshTextOutbox()
+                } }
+            }
+            .setNegativeButton("Отмена", null).create())
+    }
+
+    private fun refreshTextOutbox() {
+        if (!::outboxRecoveryBar.isInitialized || !selectionCallbackValid()) return
+        val generation = ++outboxLoadGeneration
+        MaxClient.loadTextOutbox(chatId, accountEpoch) { view, error -> AndroidUtilities.runOnUIThread {
+            if (!selectionCallbackValid() || generation != outboxLoadGeneration) return@runOnUIThread
+            if (error != null || view == null) {
+                outboxLoadFailed = true
+                outboxRecoveryBar.text = "Не удалось загрузить сообщения · Повторить"
+                outboxRecoveryBar.contentDescription = "Не удалось загрузить сохранённые сообщения. Повторить"
+                outboxRecoveryBar.visibility = View.VISIBLE
+                updateListInsets()
+                return@runOnUIThread
+            }
+            outboxLoadFailed = false
+            outboxRecoveryBar.text = "Отправка приостановлена · Возобновить"
+            outboxRecoveryBar.contentDescription = "Отправка приостановлена. Возобновить отправку"
+            outboxRecoveryBar.visibility = if (view.recoveryRequired) View.VISIBLE else View.GONE
+            val stick = isAtBottom()
+            messages.removeAll { it.outboxSynthetic }
+            view.records.forEach(::addOutboxRecord)
+            rebuild(scrollToEnd = stick)
+            updateListInsets()
+        } }
+    }
+
+    private fun addOutboxRecord(record: MaxOutboxRecord) {
+        if (record.key.chatId != chatId || record.key.accountId != draftAccount) return
+        // ACK is retained for reconciliation; history/push own the displayed message.
+        if (record.status == MaxOutboxStatus.ACKNOWLEDGED) return
+        val intent = record.intent
+        if (intent.scheduledAt != null) return
+        val id = record.serverId ?: 0L
+        // A server message already in the list is the authoritative representation.
+        if (messages.any { it.senderId == draftAccount && it.id > 0L &&
+                ((id > 0L && it.id == id) || (record.key.cid != 0L && it.cid == record.key.cid)) }) return
+        val reply = intent.replyId?.takeIf { it != 0L }?.let { replyId ->
+            val original = messages.firstOrNull { it.id == replyId }
+            MaxReply(replyId, original?.senderId ?: 0L, original?.displayText ?: "Сообщение")
+        }
+        val elements = try { intent.elementsJson?.let { org.json.JSONArray(it) } ?: org.json.JSONArray() }
+            catch (_: Exception) { org.json.JSONArray() }
+        val attachmentLabel = intent.attachments.firstOrNull()?.let { attachment ->
+            val label = when (attachment.kind) {
+                "PHOTO" -> "Фото"
+                "VIDEO" -> "Видео"
+                "ROUND_VIDEO" -> "Видеосообщение"
+                "AUDIO" -> "Голосовое сообщение"
+                else -> attachment.fileName ?: "Файл"
+            }
+            if (intent.attachments.size > 1) "$label · ${intent.attachments.size}" else label
+        }
+        val local = MaxMessage(id, record.key.cid, draftAccount, intent.text, -record.key.cid, attachmentLabel, false,
+            reply = reply, elements = elements).also {
+            it.outboxStatus = record.status
+            it.outboxSynthetic = true
+            it.pending = record.status in setOf(MaxOutboxStatus.QUEUED, MaxOutboxStatus.PREPARING, MaxOutboxStatus.IN_FLIGHT)
+            it.failed = record.status in setOf(MaxOutboxStatus.RETRYABLE, MaxOutboxStatus.FAILED, MaxOutboxStatus.DELIVERY_UNKNOWN)
+        }
+        merge(listOf(local))
+    }
+
     private fun loadOlder() {
         if (loading || reachedStart || messages.isEmpty()) return
         loading = true
         val oldest = messages.first().time
         MaxClient.loadHistory(chatId, oldest, PAGE) { list, _ ->
             AndroidUtilities.runOnUIThread {
+                if (!selectionCallbackValid()) return@runOnUIThread
                 loading = false
                 if (list == null) return@runOnUIThread
                 val before = messages.size
@@ -1094,12 +1336,17 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
         }
     }
 
+    private val deletedMessageIds = HashSet<Long>()
+
     /** Добавляет сообщения без дублей и держит порядок по времени. */
     private fun merge(list: List<MaxMessage>) {
         for (m in list) {
+            if (m.id in deletedMessageIds) continue
             if (m.isOutgoing && m.id < 0) MaxBubbles.rotateOutGradient(wallpaperDrawable)
             val index = messages.indexOfFirst { it.sameAs(m) }
-            if (index >= 0) messages[index] = m else messages.add(m)
+            if (index >= 0) {
+                if (!m.outboxSynthetic || messages[index].outboxSynthetic) messages[index] = m
+            } else messages.add(m)
         }
         messages.sortWith(compareBy({ it.time }, { it.id }))
     }
@@ -1155,7 +1402,8 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
 
     override fun onSessionReady() {
         AndroidUtilities.runOnUIThread {
-            if (destroyed || !::listView.isInitialized) return@runOnUIThread
+            if (!selectionCallbackValid() || !::listView.isInitialized) return@runOnUIThread
+            refreshTextOutbox()
             refreshAfterReconnect()
         }
     }
@@ -1169,7 +1417,7 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
         MaxClient.loadHistory(chatId, null, PAGE) { list, _ ->
             AndroidUtilities.runOnUIThread {
                 refreshingAfterReconnect = false
-                if (destroyed) return@runOnUIThread
+                if (!selectionCallbackValid()) return@runOnUIThread
                 if (list != null) {
                     val stick = isAtBottom()
                     merge(list)
@@ -1188,6 +1436,7 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
     override fun onNewMessage(chatId: Long, message: MaxMessage) {
         if (chatId != this.chatId) return
         AndroidUtilities.runOnUIThread {
+            if (!selectionCallbackValid()) return@runOnUIThread
             val stick = isAtBottom()
             merge(listOf(message))
             rebuild(scrollToEnd = stick || message.isOutgoing)
@@ -1195,10 +1444,18 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
         }
     }
 
+    override fun onTextOutboxChanged(chatId: Long) {
+        if (chatId == this.chatId) AndroidUtilities.runOnUIThread { refreshTextOutbox() }
+    }
+
     override fun onMessagesDeleted(chatId: Long, ids: List<Long>) {
         if (chatId != this.chatId) return
         AndroidUtilities.runOnUIThread {
-            if (messages.removeAll { it.id in ids }) rebuild(scrollToEnd = false)
+            if (!selectionCallbackValid()) return@runOnUIThread
+            deletedMessageIds.addAll(ids)
+            if (messages.removeAll { it.id in deletedMessageIds }) rebuild(scrollToEnd = false)
+            selection.retainAvailable(selection.ids.filterNot { it in ids })
+            updateSelection()
         }
     }
 
@@ -1233,17 +1490,121 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
 
     // ---- отправка ----
 
+    private fun mentionToken(): Pair<Int, Int>? {
+        if (!::input.isInitialized || chat.isDialog || input.selectionStart != input.selectionEnd) return null
+        val cursor = input.selectionEnd
+        val text = input.text
+        if (cursor < 0 || cursor > text.length) return null
+        var start = cursor
+        while (start > 0 && !text[start - 1].isWhitespace() && text[start - 1] != '@') start--
+        if (start == 0 || text[start - 1] != '@') return null
+        start--
+        if (start > 0 && !text[start - 1].isWhitespace()) return null
+        if (cursor < text.length && !text[cursor].isWhitespace()) return null
+        return start to cursor
+    }
+
+    private fun updateMentionSuggestions() {
+        if (!::suggestions.isInitialized || !selectionCallbackValid()) return
+        val token = mentionToken()
+        if (token == null) { suggestions.bind(emptyList()); return }
+        val members = mentionMembers
+        if (members == null) {
+            suggestions.bind(emptyList())
+            if (!mentionLoading) {
+                mentionLoading = true
+                val request = ++mentionRequest
+                MaxClient.loadMembers(chatId, 0L) { page, error -> AndroidUtilities.runOnUIThread {
+                    if (!selectionCallbackValid() || request != mentionRequest) return@runOnUIThread
+                    mentionLoading = false
+                    if (error == null && page != null) {
+                        mentionMembers = page.members.take(100)
+                        updateMentionSuggestions()
+                    }
+                } }
+            }
+            return
+        }
+        val query = input.text.substring(token.first + 1, token.second)
+        suggestions.bind(members.asSequence().filter { it.id != 0L && it.name.isNotBlank() && it.name.contains(query, ignoreCase = true) }
+            .take(20).map { MaxComposerSuggestions.Suggestion(it.name, "", "@${it.name}", it.id) }.toList())
+    }
+
+    private fun selectMention(suggestion: MaxComposerSuggestions.Suggestion) {
+        if (!selectionCallbackValid() || suggestion.userId == 0L) return
+        val token = mentionToken() ?: return
+        selectingMention = true
+        try {
+            input.text.replace(token.first, token.second, suggestion.replacement + " ")
+            mentionRanges.add(token.first, suggestion.replacement.length, suggestion.userId, suggestion.label)
+            input.setSelection(token.first + suggestion.replacement.length + 1)
+        } finally {
+            selectingMention = false
+        }
+        suggestions.bind(emptyList())
+    }
+
+    private fun chooseScheduledTime() {
+        if (scheduledSendBusy || outboxEnqueueBusy || !selectionCallbackValid() || editing != null || MaxRecorder.isRecording) return
+        val context = parentActivity ?: return
+        val text = input.text.toString()
+        if (text.isBlank()) return
+        val reply = replyTo
+        val revision = composerRevision
+        val elements = mentionRanges.elements(text)
+        val epoch = MaxClient.accountEpoch
+        val picker = org.telegram.ui.Components.AlertsCreator.createDatePickerDialog(context, "Запланировать сообщение", "Запланировать", 0L) { _, date, repeat ->
+            val whenMs = date.toLong() * 1000L
+            if (!selectionCallbackValid() || MaxClient.accountEpoch != epoch || scheduledSendBusy || outboxEnqueueBusy) return@createDatePickerDialog
+            if (repeat != 0 || whenMs <= System.currentTimeMillis()) {
+                toast("Выберите время в будущем без повтора")
+                return@createDatePickerDialog
+            }
+            if (editing != null || composerRevision != revision || replyTo !== reply || mentionRanges.elements(text).toString() != elements.toString()) {
+                toast("Сообщение изменилось. Выберите время ещё раз")
+                return@createDatePickerDialog
+            }
+            scheduledSendBusy = true
+            MaxClient.enqueueScheduledText(chatId, epoch, text, elements, reply?.id, whenMs) { record, error ->
+                AndroidUtilities.runOnUIThread {
+                    if (!selectionCallbackValid() || MaxClient.accountEpoch != epoch) return@runOnUIThread
+                    scheduledSendBusy = false
+                    if (error == null && record != null) {
+                        if (editing == null && composerRevision == revision && replyTo === reply && mentionRanges.elements(text).toString() == elements.toString()) {
+                            clearReply()
+                            input.setText("")
+                            mentionRanges.clear()
+                        }
+                        toast("Сообщение сохранено в очереди")
+                    } else {
+                        val activity = parentActivity ?: return@runOnUIThread
+                        showDialog(org.telegram.ui.ActionBar.AlertDialog.Builder(activity)
+                            .setTitle("Проверьте отложенные сообщения")
+                            .setMessage("Не удалось подтвердить отправку. Проверьте список отложенных сообщений перед повтором, чтобы не отправить сообщение дважды.")
+                            .setPositiveButton("Открыть список") { _, _ -> presentFragment(MaxScheduledFragment(chatId)) }
+                            .setNegativeButton("Закрыть", null).create())
+                    }
+                }
+            }
+        }
+        showDialog(picker.create())
+    }
+
     private fun onSend() {
-        val text = input.text.toString().trim()
-        if (text.isEmpty()) return
+        if (outboxEnqueueBusy || scheduledSendBusy || !selectionCallbackValid()) return
+        val text = input.text.toString()
+        if (text.isBlank()) return
         val edit = editing
         if (edit != null) {
+            val elements = mentionRanges.elements(text)
             clearReply()
             val index = messages.indexOfFirst { it === edit }
-            val optimistic = edit.withText(text)
+            val optimistic = MaxMessage(edit.id, edit.cid, edit.senderId, text, edit.time, edit.attachLabel, edit.isService,
+                edit.attaches, edit.reply, edit.forwardFrom, edit.forwardSenderId, true, elements, edit.inlineKeyboard, edit.scheduledAt)
+                .also { it.reactions = edit.reactions }
             if (index >= 0) messages[index] = optimistic
             rebuild(scrollToEnd = false)
-            MaxClient.editMessage(chatId, edit.id, text) { error ->
+            MaxClient.editMessage(chatId, edit.id, text, elements) { error ->
                 if (error != null) AndroidUtilities.runOnUIThread {
                     val current = messages.indexOfFirst { it === optimistic }
                     if (current >= 0) {
@@ -1256,21 +1617,35 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
             return
         }
         val reply = replyTo
-        clearReply()
-        input.setText("")
-        val local = MaxMessage(
-            0L, -System.currentTimeMillis(), MaxStore.accountId, text, System.currentTimeMillis(), null, false,
-            reply = reply?.let { MaxReply(it.id, it.senderId, it.displayText) },
-        )
-        local.pending = true
-        merge(listOf(local))
-        rebuild(scrollToEnd = true)
-        MaxClient.sendMessage(chatId, local, reply?.id) { sent, error -> replaceLocal(local, sent, error) }
+        val elements = org.json.JSONArray(mentionRanges.elements(text).toString())
+        val revision = composerRevision
+        outboxEnqueueBusy = true
+        updateSendButton()
+        MaxClient.enqueueText(chatId, accountEpoch, text, elements, reply?.id) { record, error ->
+            AndroidUtilities.runOnUIThread {
+                if (!selectionCallbackValid()) return@runOnUIThread
+                outboxEnqueueBusy = false
+                updateSendButton()
+                if (error != null || record == null) {
+                    toast("Не удалось сохранить сообщение. Текст остался в поле ввода.")
+                } else {
+                    if (editing == null && composerRevision == revision && replyTo === reply &&
+                        mentionRanges.elements(text).toString() == elements.toString()) {
+                        clearReply()
+                        input.setText("")
+                        mentionRanges.clear()
+                        MaxDrafts.set(draftAccount, chatId, "")
+                    }
+                    refreshTextOutbox()
+                }
+            }
+        }
     }
 
     /** Подменяет локальное сообщение подтверждённым или помечает его неотправленным. */
     private fun replaceLocal(local: MaxMessage, sent: MaxMessage?, error: Throwable?) {
         AndroidUtilities.runOnUIThread {
+            if (!selectionCallbackValid()) return@runOnUIThread
             if (error != null || sent == null) {
                 // Подтверждение могло уже прийти пушем до ответа запроса.
                 if (messages.none { it === local }) return@runOnUIThread
@@ -1297,9 +1672,24 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
     // ---- вложения: отправка ----
 
     /** Меню скрепки — всплывающее, как меню в Telegram. */
+    private fun openRoundCamera() {
+        if (editing != null) { toast("Завершите редактирование перед записью"); return }
+        val reply = replyTo
+        presentFragment(MaxRoundCameraFragment { file, duration, _ ->
+            if (!selectionCallbackValid()) return@MaxRoundCameraFragment false
+            val epoch = accountEpoch
+            enqueueCapturedMedia(
+                MaxClient.PickedMedia("ROUND_VIDEO", file.name, durationMs = duration) {
+                    java.io.FileInputStream(file)
+                }, reply, epoch, file)
+            true
+        })
+    }
+
     private fun showAttachMenu() {
         ItemOptions.makeOptions(this, attachButton)
             .add(org.telegram.messenger.R.drawable.msg_photos, "Фото или видео") { pick(REQ_PHOTO) }
+            .add(org.telegram.messenger.R.drawable.msg_video, "Видеосообщение") { openRoundCamera() }
             .add(org.telegram.messenger.R.drawable.msg_video, "Видео") { pick(REQ_VIDEO) }
             .add(org.telegram.messenger.R.drawable.msg_photos, "Камера") { cameraPhoto() }
             .add(org.telegram.messenger.R.drawable.msg_video, "Видео с камеры") { cameraVideo() }
@@ -1314,17 +1704,22 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
     private fun cameraPhoto() {
         val activity = parentActivity ?: return
         val file = createCameraFile("jpg")
-        val uri = FileProvider.getUriForFile(activity, activity.packageName + ".provider", file)
-        val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
-        intent.putExtra(MediaStore.EXTRA_OUTPUT, uri)
-        intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
         try {
+            val uri = FileProvider.getUriForFile(activity, activity.packageName + ".provider", file)
+            val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
+            intent.putExtra(MediaStore.EXTRA_OUTPUT, uri)
+            intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            cameraOutputFile = file
+            cameraOutputUri = uri
             startActivityForResult(intent, REQ_CAMERA_PHOTO)
         } catch (e: Throwable) {
+            file.delete()
+            if (cameraOutputFile === file) {
+                cameraOutputFile = null
+                cameraOutputUri = null
+            }
             toast("Камера недоступна")
         }
-        cameraOutputFile = file
-        cameraOutputUri = uri
     }
 
     private var cameraOutputFile: File? = null
@@ -1431,10 +1826,15 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
         intent.addCategory(Intent.CATEGORY_OPENABLE)
         when (request) {
             REQ_PHOTO -> {
-                intent.type = "image/*"
+                intent.type = "*/*"
                 intent.putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
+                intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
             }
             REQ_VIDEO -> intent.type = "video/*"
+            REQ_FILE -> {
+                intent.type = "*/*"
+                intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            }
             else -> intent.type = "*/*"
         }
         try {
@@ -1445,118 +1845,146 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
     }
 
     override fun onActivityResultFragment(requestCode: Int, resultCode: Int, data: Intent?) {
-        if (resultCode != Activity.RESULT_OK) return
-        when (requestCode) {
-            REQ_CAMERA_PHOTO -> {
-                cameraOutputUri?.let { uri ->
-                    val local = MaxMessage(0L, -System.currentTimeMillis(), MaxStore.accountId, "", System.currentTimeMillis(), "Фото", false)
-                    local.pending = true
-                    merge(listOf(local))
-                    rebuild(scrollToEnd = true)
-                    Thread {
-                        val bytes = try {
-                            readPhoto(parentActivity ?: return@Thread, uri)
-                        } catch (e: Throwable) {
-                            replaceLocal(local, null, e)
-                            return@Thread
-                        }
-                        MaxClient.sendPhoto(chatId, bytes, "", local.cid) { sent, error -> replaceLocal(local, sent, error) }
-                    }.start()
-                }
-                cameraOutputFile = null
-                cameraOutputUri = null
-            }
-            REQ_CAMERA_VIDEO -> {
-                cameraOutputUri?.let { uri ->
-                    val local = MaxMessage(0L, -System.currentTimeMillis(), MaxStore.accountId, "", System.currentTimeMillis(), "Видео", false)
-                    local.pending = true
-                    merge(listOf(local))
-                    rebuild(scrollToEnd = true)
-                    Thread {
-                        val bytes = try {
-                            readLimited(parentActivity ?: return@Thread, uri, MAX_VIDEO)
-                        } catch (e: Throwable) {
-                            replaceLocal(local, null, e)
-                            return@Thread
-                        }
-                        MaxClient.sendVideo(chatId, bytes, "", local.cid) { sent, error -> replaceLocal(local, sent, error) }
-                    }.start()
-                }
-                cameraOutputFile = null
-                cameraOutputUri = null
-            }
-            else -> {
-                val uri = data?.data ?: return
-                val mime = try { parentActivity?.contentResolver?.getType(uri) } catch (e: Throwable) { null } ?: ""
-                when {
-                    requestCode == REQ_VIDEO || (requestCode == REQ_PHOTO && mime.startsWith("video/")) -> sendPickedVideo(uri)
-                    requestCode == REQ_PHOTO -> sendPickedPhoto(uri)
-                    requestCode == REQ_FILE -> sendPickedFile(uri)
-                }
-            }
-        }
-    }
-
-    private fun sendPickedPhoto(uri: Uri) {
-        val context = parentActivity ?: return
-        val local = MaxMessage(0L, -System.currentTimeMillis(), MaxStore.accountId, "", System.currentTimeMillis(), "Фото", false)
-        local.pending = true
-        merge(listOf(local))
-        rebuild(scrollToEnd = true)
-        val upload = {
-        Thread {
-            val bytes = try {
-                readPhoto(context, uri)
-            } catch (e: Throwable) {
-                replaceLocal(local, null, e)
-                return@Thread
-            }
-            MaxClient.sendPhoto(chatId, bytes, "", local.cid) { sent, error -> replaceLocal(local, sent, error) }
-        }.start()
-        Unit
-        }
-        attachmentRetries[local.cid] = upload
-        upload()
-    }
-
-    private fun sendPickedVideo(uri: Uri) {
-        val context = parentActivity ?: return
-        var size = 0L
-        try {
-            context.contentResolver.query(uri, null, null, null, null)?.use { c ->
-                val s = c.getColumnIndex(OpenableColumns.SIZE)
-                if (c.moveToFirst() && s >= 0) size = c.getLong(s)
-            }
-        } catch (ignored: Throwable) {
-        }
-        if (size > MAX_VIDEO) {
-            toast("Видео больше 200 МБ пока не отправить")
+        if (requestCode in setOf(REQ_CAMERA_PHOTO, REQ_CAMERA_VIDEO) &&
+            (resultCode != Activity.RESULT_OK || !selectionCallbackValid())) {
+            cameraOutputFile?.delete()
+            cameraOutputFile = null
+            cameraOutputUri = null
             return
         }
-        val local = MaxMessage(0L, -System.currentTimeMillis(), MaxStore.accountId, "", System.currentTimeMillis(), "Видео", false)
-        local.pending = true
-        merge(listOf(local))
-        rebuild(scrollToEnd = true)
-        val upload = {
-        Thread {
-            val bytes = try {
-                readLimited(context, uri, MAX_VIDEO)
-            } catch (e: Throwable) {
-                replaceLocal(local, null, e)
-                return@Thread
+        if (resultCode != Activity.RESULT_OK || !selectionCallbackValid()) return
+        when (requestCode) {
+            REQ_CAMERA_PHOTO -> {
+                val uri = cameraOutputUri
+                val file = cameraOutputFile
+                cameraOutputUri = null
+                cameraOutputFile = null
+                uri?.let {
+                    val context = parentActivity ?: return
+                    val epoch = accountEpoch
+                    val reply = replyTo
+                    enqueueCapturedMedia(MaxClient.PickedMedia("PHOTO", file?.name) {
+                        ByteArrayInputStream(readPhoto(context, uri, MAX_FILE))
+                    }, reply, epoch, file)
+                }
             }
-            MaxClient.sendVideo(chatId, bytes, "", local.cid) { sent, error -> replaceLocal(local, sent, error) }
-        }.start()
-        Unit
+            REQ_CAMERA_VIDEO -> {
+                val uri = cameraOutputUri
+                val file = cameraOutputFile
+                cameraOutputUri = null
+                cameraOutputFile = null
+                uri?.let {
+                    val context = parentActivity ?: return
+                    val epoch = accountEpoch
+                    val reply = replyTo
+                    enqueueCapturedMedia(MaxClient.PickedMedia("VIDEO", file?.name) {
+                        context.contentResolver.openInputStream(uri)
+                            ?: throw IllegalStateException("Не удалось открыть видео")
+                    }, reply, epoch, file)
+                }
+            }
+            REQ_PHOTO -> showAttachmentPreview(data)
+            REQ_VIDEO -> showAttachmentPreview(data, "video/*")
+            REQ_FILE -> showAttachmentPreview(data, "*/*", sendAsFiles = true)
         }
-        attachmentRetries[local.cid] = upload
-        upload()
+    }
+
+    private fun showAttachmentPreview(data: Intent?, fallbackMime: String = "", sendAsFiles: Boolean = false) {
+        val context = parentActivity ?: return
+        val uris = ArrayList<Uri>()
+        data?.clipData?.let { clip ->
+            for (index in 0 until clip.itemCount) clip.getItemAt(index).uri?.let(uris::add)
+        }
+        if (uris.isEmpty()) data?.data?.let(uris::add)
+        val distinctUris = uris.distinct().take(10)
+        if (distinctUris.isEmpty()) return
+        if (uris.size > 10) toast("Можно выбрать не больше 10 файлов")
+        val items = distinctUris.mapNotNull { uri ->
+            var name = "Файл"
+            try {
+                context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                    val column = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (cursor.moveToFirst() && column >= 0) name = cursor.getString(column) ?: name
+                }
+            } catch (_: Throwable) {
+            }
+            val mime = try { context.contentResolver.getType(uri) } catch (_: Exception) { null }
+                ?: if (fallbackMime == "*/*") "application/octet-stream" else fallbackMime
+            if (mime.startsWith("image/", ignoreCase = true) ||
+                mime.startsWith("video/", ignoreCase = true) ||
+                fallbackMime == "*/*"
+            ) {
+                MaxAttachmentPreviewFragment.Item(uri, name, mime)
+            } else null
+        }
+        if (items.isEmpty()) {
+            toast("Нет файлов для отправки")
+            return
+        }
+        presentFragment(MaxAttachmentPreviewFragment(items) { selected, caption, complete ->
+            sendPreviewItems(selected, caption, sendAsFiles, complete)
+        })
+    }
+
+    private fun sendPreviewItems(
+        items: List<MaxAttachmentPreviewFragment.Item>,
+        caption: String,
+        sendAsFiles: Boolean,
+        onComplete: (Throwable?) -> Unit,
+    ) {
+        val epoch = accountEpoch
+        val reply = replyTo
+        if (epoch != MaxClient.accountEpoch) {
+            onComplete(IllegalStateException("Аккаунт изменился"))
+            return
+        }
+        val context = parentActivity ?: run {
+            onComplete(IllegalStateException("Экран чата закрыт"))
+            return
+        }
+        val picked = items.map { item ->
+            val kind = when {
+                sendAsFiles -> "FILE"
+                item.mime.startsWith("video/", ignoreCase = true) -> "VIDEO"
+                item.mime.startsWith("image/", ignoreCase = true) -> "PHOTO"
+                else -> "FILE"
+            }
+            MaxClient.PickedMedia(kind, item.name.takeIf { kind == "FILE" }) {
+                check(epoch == MaxClient.accountEpoch) { "Аккаунт изменился" }
+                if (kind == "PHOTO") {
+                    ByteArrayInputStream(readPhoto(context, item.uri, MAX_FILE))
+                } else {
+                    context.contentResolver.openInputStream(item.uri)
+                        ?: throw IllegalStateException("Не удалось открыть ${item.name}")
+                }
+            }
+        }
+        MaxClient.enqueuePickedMedia(chatId, epoch, picked, caption, reply?.id) { records, error ->
+            AndroidUtilities.runOnUIThread {
+                if (!selectionCallbackValid()) {
+                    onComplete(error ?: IllegalStateException("Аккаунт изменился"))
+                    return@runOnUIThread
+                }
+                if (error == null && records != null && records.isNotEmpty()) {
+                    if (reply != null && replyTo === reply) clearReply()
+                    records.forEach(::addOutboxRecord)
+                    rebuild(scrollToEnd = true)
+                    refreshTextOutbox()
+                    onComplete(null)
+                } else {
+                    onComplete(error ?: IllegalStateException("Не удалось сохранить вложения"))
+                }
+            }
+        }
     }
 
     /** Фото ужимаем до 2560 по большей стороне и JPEG 87 — как делают клиенты MAX. */
-    private fun readPhoto(context: Context, uri: Uri): ByteArray {
-        val raw = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            ?: throw IllegalStateException("файл не открылся")
+    private fun readPhoto(context: Context, uri: Uri, maxBytes: Long? = null): ByteArray {
+        val raw = if (maxBytes == null) {
+            context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+        } else {
+            readLimited(context, uri, maxBytes)
+        } ?: throw IllegalStateException("файл не открылся")
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(raw, 0, raw.size, bounds)
         var sample = 1
@@ -1568,58 +1996,22 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
         return out.toByteArray()
     }
 
-    private fun sendPickedFile(uri: Uri) {
-        val context = parentActivity ?: return
-        var name = "file"
-        var size = 0L
-        try {
-            context.contentResolver.query(uri, null, null, null, null)?.use { c ->
-                if (c.moveToFirst()) {
-                    val n = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    val s = c.getColumnIndex(OpenableColumns.SIZE)
-                    if (n >= 0) name = c.getString(n) ?: name
-                    if (s >= 0) size = c.getLong(s)
-                }
-            }
-        } catch (ignored: Throwable) {
-        }
-        if (size > MAX_FILE) {
-            toast("Файл больше 100 МБ пока не отправить")
-            return
-        }
-        val local = MaxMessage(0L, -System.currentTimeMillis(), MaxStore.accountId, "", System.currentTimeMillis(), name, false)
-        local.pending = true
-        merge(listOf(local))
-        rebuild(scrollToEnd = true)
-        val upload = {
-        Thread {
-            val bytes = try {
-                readLimited(context, uri, MAX_FILE)
-            } catch (e: Throwable) {
-                replaceLocal(local, null, e)
-                return@Thread
-            }
-            MaxClient.sendFile(chatId, bytes, name, local.cid) { sent, error -> replaceLocal(local, sent, error) }
-        }.start()
-        Unit
-        }
-        attachmentRetries[local.cid] = upload
-        upload()
-    }
-
     private fun cameraVideo() {
         val activity = parentActivity ?: return
+        var file: File? = null
         try {
-            val file = createCameraFile("mp4")
-            val uri = FileProvider.getUriForFile(activity, activity.packageName + ".provider", file)
+            val createdFile = createCameraFile("mp4")
+            file = createdFile
+            val uri = FileProvider.getUriForFile(activity, activity.packageName + ".provider", createdFile)
             val intent = Intent(MediaStore.ACTION_VIDEO_CAPTURE)
             intent.putExtra(MediaStore.EXTRA_OUTPUT, uri)
             intent.putExtra(MediaStore.EXTRA_SIZE_LIMIT, MAX_VIDEO)
             intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            cameraOutputFile = file
+            cameraOutputFile = createdFile
             cameraOutputUri = uri
             startActivityForResult(intent, REQ_CAMERA_VIDEO)
         } catch (e: Throwable) {
+            file?.delete()
             cameraOutputFile = null
             cameraOutputUri = null
             toast("Камера недоступна")
@@ -1628,46 +2020,35 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
 
     private fun showStickers() {
         val context = parentActivity ?: return
-        toast("Загружаем стикеры…")
-        MaxClient.stickerPacks { packs, error -> AndroidUtilities.runOnUIThread {
-            if (destroyed || parentActivity == null) return@runOnUIThread
-            if (error != null) { toast("Не удалось загрузить стикеры: " + MaxLog.describe(error)); return@runOnUIThread }
-            if (packs.isEmpty()) { toast("Нет доступных наборов стикеров"); return@runOnUIThread }
-            showDialog(AlertDialog.Builder(context).setTitle("Стикеры MAX")
-                .setItems(packs.map { it.name.ifEmpty { "Стикеры" } }.toTypedArray()) { _, index -> showStickerPack(packs[index]) }
-                .setNegativeButton("Отмена", null).create())
-        } }
-    }
-
-    private fun showStickerPack(pack: MaxClient.StickerPack) {
-        val context = parentActivity ?: return
-        toast("Загружаем набор…")
-        MaxClient.stickers(pack.ids) { stickers, error -> AndroidUtilities.runOnUIThread {
-            if (destroyed || parentActivity == null) return@runOnUIThread
-            if (error != null) { toast("Не удалось загрузить набор: " + MaxLog.describe(error)); return@runOnUIThread }
-            if (stickers.isEmpty()) { toast("В наборе нет доступных стикеров"); return@runOnUIThread }
-            val container = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-            val scroll = android.widget.ScrollView(context)
-            scroll.addView(container)
-            val dialog = AlertDialog.Builder(context).setTitle(pack.name).setView(scroll).setNegativeButton("Закрыть", null).create()
-            stickers.chunked(4).forEach { group ->
-                val row = LinearLayout(context)
-                group.forEach { sticker ->
-                    val image = BackupImageView(context)
-                    MaxImages.bindImage(image, sticker.url, AndroidUtilities.dp(72f), 0)
-                    image.setOnClickListener {
-                        dialog.dismiss()
-                        val local = MaxMessage(0L, -System.currentTimeMillis(), MaxStore.accountId, "", System.currentTimeMillis(), "Стикер", false)
-                        local.pending = true
-                        merge(listOf(local)); rebuild(scrollToEnd = true)
-                        MaxClient.sendSticker(chatId, sticker.id, local.cid) { sent, e -> replaceLocal(local, sent, e) }
-                    }
-                    row.addView(image, LayoutHelper.createLinear(72, 72, 4f, 4f, 4f, 4f))
+        if (stickerPanel == null) {
+            val panel = MaxStickerPanel(context) { sticker ->
+                if (!selectionCallbackValid()) return@MaxStickerPanel
+                if (editing != null) {
+                    toast("Завершите редактирование перед отправкой стикера")
+                    return@MaxStickerPanel
                 }
-                container.addView(row)
+                val reply = replyTo
+                val local = MaxMessage(0L, -System.currentTimeMillis(), MaxStore.accountId, "", System.currentTimeMillis(), "Стикер", false,
+                    reply = reply?.let { MaxReply(it.id, it.senderId, it.displayText) })
+                local.pending = true
+                merge(listOf(local)); rebuild(scrollToEnd = true)
+                MaxClient.sendSticker(chatId, sticker.id, local.cid, reply?.id) { sent, e ->
+                    AndroidUtilities.runOnUIThread {
+                        if (!selectionCallbackValid()) return@runOnUIThread
+                        if (e == null && sent != null && reply != null && replyTo === reply && editing == null) clearReply()
+                        replaceLocal(local, sent, e)
+                    }
+                }
             }
-            showDialog(dialog)
-        } }
+            stickerPanel = panel
+            emojiHolder.addView(panel, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT.toFloat()))
+        } else stickerPanel?.refresh()
+        emojiView?.visibility = View.GONE
+        stickerPanel?.visibility = View.VISIBLE
+        emojiShown = true
+        AndroidUtilities.hideKeyboard(input)
+        emojiHolder.visibility = View.VISIBLE
+        emojiButton.setImageResource(org.telegram.messenger.R.drawable.input_keyboard)
     }
 
     private fun readLimited(context: Context, uri: Uri, limit: Long): ByteArray {
@@ -1764,6 +2145,44 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
      * Ответ свайпом влево, как в Telegram: пузырь уезжает за пальцем, справа проявляется
      * круглая кнопка «ответить»; отпустили дальше порога — ответ на это сообщение.
      */
+    private inner class SelectionTouch(context: Context) : RecyclerView.OnItemTouchListener {
+        private val slop = android.view.ViewConfiguration.get(context).scaledTouchSlop
+        private var x = 0f
+        private var y = 0f
+        private var messageId = 0L
+        private var moved = false
+
+        override fun onInterceptTouchEvent(rv: RecyclerView, e: android.view.MotionEvent): Boolean {
+            when (e.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    x = e.x
+                    y = e.y
+                    moved = false
+                    val child = rv.findChildViewUnder(x, y)
+                    val row = child?.let { rows.getOrNull(rv.getChildAdapterPosition(it)) } as? MaxMessage
+                    messageId = if (selection.count > 0 && row != null && row.id > 0 && !row.pending && !row.failed && !row.isService) row.id else 0L
+                }
+                android.view.MotionEvent.ACTION_MOVE -> if (Math.abs(e.x - x) > slop || Math.abs(e.y - y) > slop) moved = true
+                android.view.MotionEvent.ACTION_CANCEL -> messageId = 0L
+                android.view.MotionEvent.ACTION_UP -> {
+                    val id = messageId
+                    messageId = 0L
+                    val child = rv.findChildViewUnder(e.x, e.y)
+                    val row = child?.let { rows.getOrNull(rv.getChildAdapterPosition(it)) } as? MaxMessage
+                    if (id > 0 && !moved && selection.count > 0 && row?.id == id) {
+                        listView.cancelClickRunnables(true)
+                        toggleSelection(row)
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+
+        override fun onTouchEvent(rv: RecyclerView, e: android.view.MotionEvent) {}
+        override fun onRequestDisallowInterceptTouchEvent(disallowIntercept: Boolean) {}
+    }
+
     private inner class SwipeToReply(context: Context) : RecyclerView.OnItemTouchListener {
         private val slop = android.view.ViewConfiguration.get(context).scaledTouchSlop
         private val threshold = AndroidUtilities.dp(64f).toFloat()
@@ -1841,7 +2260,7 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
 
     /** Отвечать можно на настоящее сообщение и только там, где есть поле ввода. */
     private fun canSwipeReply(message: MaxMessage): Boolean =
-        message.id != 0L && !message.isService && !message.pending && joinBar?.visibility != View.VISIBLE &&
+        selection.count == 0 && message.id != 0L && !message.isService && !message.pending && joinBar?.visibility != View.VISIBLE &&
             searchBar.visibility != View.VISIBLE
 
     // ---- меню действий ----
@@ -1852,7 +2271,7 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
      */
     private fun showActions(message: MaxMessage, anchor: View) {
         val context = parentActivity ?: return
-        if (message.isService || message.pending) return
+        if (message.isService || (message.pending && message.outboxStatus != MaxOutboxStatus.QUEUED)) return
         val sent = message.id != 0L
         val canEdit = message.isOutgoing && message.text.isNotEmpty() && message.forwardFrom == null && message.forwardSenderId == 0L
         val options = ItemOptions.makeOptions(this, anchor)
@@ -1884,6 +2303,7 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
             options.addGap()
         }
         options
+            .addIf(message.id > 0 && !message.failed, org.telegram.messenger.R.drawable.msg_copy, "Выбрать") { toggleSelection(message) }
             .addIf(sent, org.telegram.messenger.R.drawable.menu_reply, "Ответить") { startReply(message) }
             .addIf(message.text.isNotEmpty() && "MESSAGE_COPY_NOT_ALLOWED" !in chat.options, org.telegram.messenger.R.drawable.msg_copy, "Копировать") {
                 AndroidUtilities.addToClipboard(message.text)
@@ -1893,13 +2313,20 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
             .addIf(sent && !chat.isSaved && (chat.isDialog || chat.isAdmin(MaxStore.accountId) || "ALL_CAN_PIN_MESSAGE" in chat.options) && chat.pinned?.id != message.id, org.telegram.messenger.R.drawable.msg_pin, "Закрепить") { pin(message) }
             .addIf(sent && chat.pinned?.id == message.id, org.telegram.messenger.R.drawable.msg_unpin, "Открепить") { confirmUnpin() }
             .addIf(sent && canEdit, org.telegram.messenger.R.drawable.msg_edit, "Изменить") { startEdit(message) }
-            .addIf(message.failed && message.attachLabel == null, org.telegram.messenger.R.drawable.msg_retry, "Повторить") {
-                message.failed = false
-                message.pending = true
-                refreshMessage(message.id)
-                MaxClient.sendMessage(chatId, message, message.reply?.messageId) { sentMessage, error ->
-                    replaceLocal(message, sentMessage, error)
-                }
+            .addIf(message.outboxStatus == MaxOutboxStatus.RETRYABLE, org.telegram.messenger.R.drawable.msg_retry, "Повторить") {
+                MaxClient.retryTextOutbox(chatId, message.cid, accountEpoch) { error -> AndroidUtilities.runOnUIThread {
+                    if (!selectionCallbackValid()) return@runOnUIThread
+                    if (error != null) toast("Не удалось повторить отправку")
+                    refreshTextOutbox()
+                } }
+            }
+            .addIf(message.failed && message.outboxStatus == null && message.attachLabel == null, org.telegram.messenger.R.drawable.msg_retry, "Повторить") {
+                MaxClient.enqueueText(chatId, accountEpoch, message.text, message.elements, message.reply?.messageId) { record, error -> AndroidUtilities.runOnUIThread {
+                    if (!selectionCallbackValid()) return@runOnUIThread
+                    if (error == null && record != null) messages.remove(message)
+                    else toast("Не удалось сохранить сообщение для отправки")
+                    refreshTextOutbox()
+                } }
             }
             .addIf(message.failed && attachmentRetries.containsKey(message.cid), org.telegram.messenger.R.drawable.msg_retry, "Повторить") {
                 message.failed = false
@@ -1907,7 +2334,14 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
                 rebuild(scrollToEnd = false)
                 attachmentRetries[message.cid]?.invoke()
             }
-            .addIf(message.failed, org.telegram.messenger.R.drawable.msg_delete, "Удалить", true) {
+            .addIf(message.outboxStatus in setOf(MaxOutboxStatus.QUEUED, MaxOutboxStatus.RETRYABLE, MaxOutboxStatus.FAILED, MaxOutboxStatus.DELIVERY_UNKNOWN), org.telegram.messenger.R.drawable.msg_delete, "Удалить из очереди", true) {
+                MaxClient.discardTextOutbox(chatId, message.cid, accountEpoch) { error -> AndroidUtilities.runOnUIThread {
+                    if (!selectionCallbackValid()) return@runOnUIThread
+                    if (error != null) toast("Не удалось удалить сообщение из очереди")
+                    refreshTextOutbox()
+                } }
+            }
+            .addIf(message.failed && message.outboxStatus == null, org.telegram.messenger.R.drawable.msg_delete, "Удалить", true) {
                 attachmentRetries.remove(message.cid)
                 messages.remove(message)
                 rebuild(scrollToEnd = false)
@@ -1919,21 +2353,120 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
 
     /** Моя реакция: та же — снять, другая — поставить. Показываем сразу, сервер подтверждает. */
     private fun toggleReaction(message: MaxMessage, emoji: String) {
+        if (!selectionCallbackValid() || reactionOperations.containsKey(message.id)) return
         val current = message.reactions
         val next = if (current?.mine == emoji) null else emoji
-        message.reactions = current?.withMine(next) ?: next?.let { MaxReactions(listOf(it to 1), it) }
+        val optimistic = current?.withMine(next) ?: next?.let { MaxReactions(listOf(it to 1), it) }
+        val operation = ++reactionOperationSequence
+        reactionOperations[message.id] = operation
+        message.reactions = optimistic
         refreshMessage(message.id)
-        MaxClient.setReaction(chatId, message.id, next) { _, error ->
-            if (error != null) {
-                message.reactions = current
-                AndroidUtilities.runOnUIThread { refreshMessage(message.id) }
-                toast("Реакция не поставлена: " + MaxLog.describe(error))
+        MaxClient.setReaction(chatId, message.id, next) { result, error ->
+            AndroidUtilities.runOnUIThread {
+                if (!selectionCallbackValid() || reactionOperations[message.id] != operation) return@runOnUIThread
+                reactionOperations.remove(message.id)
+                if (!messages.any { it === message }) return@runOnUIThread
+                if (error == null) {
+                    message.reactions = result ?: optimistic
+                    refreshMessage(message.id)
+                    return@runOnUIThread
+                }
+                if (message.reactions === optimistic) {
+                    message.reactions = current
+                    refreshMessage(message.id)
+                    toast("Не удалось подтвердить реакцию: " + MaxLog.describe(error))
+                }
             }
         }
     }
 
     private fun vote(message: MaxMessage, poll: MaxPoll, answerIds: List<Int>) {
         MaxClient.vote(chatId, message.id, poll, answerIds) { e -> if (e != null) toast("Голос не принят: " + MaxLog.describe(e)) }
+    }
+
+    private fun botButton(message: MaxMessage, keyboard: MaxBotKeyboard, button: MaxBotKeyboard.Button, row: Int, column: Int) {
+        if (!selectionCallbackValid() || selection.count > 0 || message.id <= 0) return
+        when (button.type.uppercase()) {
+            "CALLBACK" -> {
+                val key = Triple(message.id, row, column)
+                if (!botButtonsBusy.add(key)) return
+                refreshMessage(message.id)
+                MaxClient.botCallback(chatId, message.id, keyboard.callbackId, button.payload) { answer, error ->
+                    AndroidUtilities.runOnUIThread {
+                        if (!selectionCallbackValid()) return@runOnUIThread
+                        botButtonsBusy.remove(key)
+                        refreshMessage(message.id)
+                        if (isPaused()) return@runOnUIThread
+                        if (error != null) {
+                            toast("Не удалось подтвердить действие. Проверьте чат перед повтором.")
+                            return@runOnUIThread
+                        }
+                        val rawUrl = answer?.opt("url") as? String
+                        val url = MaxBotKeyboard.safeUrl(rawUrl)
+                        val text = (answer?.opt("text") as? String)?.takeIf(String::isNotBlank)?.take(1000)
+                        val context = parentActivity ?: return@runOnUIThread
+                        when {
+                            url != null -> MaxMedia.openExternal(context, url)
+                            text != null -> toast(text)
+                            !rawUrl.isNullOrBlank() -> toast("Ссылка недоступна")
+                        }
+                    }
+                }
+            }
+            "LINK" -> {
+                val url = MaxBotKeyboard.safeUrl(button.url)
+                val context = parentActivity ?: return
+                if (url == null) toast("Ссылка недоступна") else MaxMedia.openExternal(context, url)
+            }
+            else -> toast("Это действие пока не поддерживается")
+        }
+    }
+
+    private fun showReactionDetails(message: MaxMessage) {
+        if (!selectionCallbackValid() || message.id <= 0) return
+        val context = parentActivity ?: return
+        val content = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        val scroll = android.widget.ScrollView(context).apply { addView(content) }
+        val dialog = AlertDialog.Builder(context).setTitle("Реакции").setView(scroll).setNegativeButton("Закрыть", null).create()
+        fun label(value: String): TextView = TextView(context).apply {
+            text = value
+            setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 15f)
+            setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText))
+            setPadding(AndroidUtilities.dp(20f), AndroidUtilities.dp(14f), AndroidUtilities.dp(20f), AndroidUtilities.dp(14f))
+        }
+        fun load() {
+            content.removeAllViews()
+            content.addView(label("Загружаем реакции…"))
+            MaxClient.detailedReactions(chatId, message.id) { result, error ->
+                AndroidUtilities.runOnUIThread {
+                    if (!selectionCallbackValid() || !dialog.isShowing) return@runOnUIThread
+                    content.removeAllViews()
+                    if (error != null || result == null) {
+                        content.addView(label("Не удалось загрузить реакции. Нажмите, чтобы повторить").apply {
+                            setOnClickListener { load() }
+                        })
+                    } else if (result.isEmpty()) {
+                        content.addView(label("Пока нет реакций"))
+                    } else {
+                        content.addView(label("Показано не более 100 реакций"))
+                        result.take(100).forEach { (userId, emoji) ->
+                            val name = MaxContacts.get(userId)?.name ?: "Пользователь $userId"
+                            content.addView(label("$emoji  $name").apply {
+                                contentDescription = "$emoji, $name"
+                                setOnClickListener {
+                                    if (selectionCallbackValid()) {
+                                        dialog.dismiss()
+                                        presentFragment(MaxProfileFragment(0L, userId))
+                                    }
+                                }
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        showDialog(dialog)
+        load()
     }
 
     private fun refreshMessage(messageId: Long) {
@@ -1944,6 +2477,8 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
     override fun onReactionsChanged(chatId: Long, messageId: Long, reactions: MaxReactions?) {
         if (chatId != this.chatId) return
         AndroidUtilities.runOnUIThread {
+            if (!selectionCallbackValid()) return@runOnUIThread
+            if (reactionOperations.containsKey(messageId)) return@runOnUIThread
             val message = messages.firstOrNull { it.id == messageId } ?: return@runOnUIThread
             // Пуш не знает, какая реакция моя: сохраняем свою, если её счётчик ещё жив.
             val oldMine = message.reactions?.mine
@@ -1954,6 +2489,110 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
                 else -> reactions
             }
             refreshMessage(messageId)
+        }
+    }
+
+    private fun selectedMessages(): List<MaxMessage> = messages.filter { selection.contains(it.id) }.sortedBy { it.time }
+
+    private fun toggleSelection(message: MaxMessage) {
+        if (selectionBusy || message.id <= 0 || message.isService || message.pending || message.failed) return
+        selection.toggle(message.id)
+        updateSelection()
+    }
+
+    private fun clearSelection() {
+        selection.clear()
+        updateSelection()
+    }
+
+    private fun updateSelection() {
+        if (!::selectionBar.isInitialized || destroyed) return
+        val selected = selectedMessages()
+        selectionBar.visibility = if (selection.count > 0) View.VISIBLE else View.GONE
+        selectionBar.bind(selection.count, !selectionBusy && "MESSAGE_COPY_NOT_ALLOWED" !in chat.options && selected.any { it.text.isNotEmpty() },
+            !selectionBusy && "DISABLE_FORWARD" !in chat.options && selected.size == selection.count,
+            !selectionBusy && selected.size == selection.count)
+        adapter.notifyDataSetChanged()
+    }
+
+    private fun selectionCallbackValid(): Boolean = !destroyed && MaxStore.accountId == draftAccount && MaxClient.accountEpoch == accountEpoch
+
+    private fun copySelection() {
+        if (selectionBusy || "MESSAGE_COPY_NOT_ALLOWED" in chat.options) return
+        val text = selectedMessages().map { it.text }.filter { it.isNotEmpty() }.joinToString("\n\n")
+        if (text.isEmpty()) return
+        AndroidUtilities.addToClipboard(text)
+        toast("Текст скопирован")
+        clearSelection()
+    }
+
+    private fun forwardSelection() {
+        if (selectionBusy || "DISABLE_FORWARD" in chat.options) return
+        val selected = selectedMessages()
+        if (selected.isEmpty() || selected.size != selection.count) return
+        val ids = selected.map { it.id }
+        presentFragment(MaxDialogsFragment(pick = { target ->
+            if (!selectionCallbackValid() || selectionBusy || selection.ids.toSet() != ids.toSet() || "DISABLE_FORWARD" in chat.options) return@MaxDialogsFragment
+            selectionBusy = true
+            updateSelection()
+            fun sendNext(index: Int) {
+                if (!selectionCallbackValid()) return
+                if (index == ids.size) {
+                    selectionBusy = false
+                    toast("Переслано: ${target.title}")
+                    clearSelection()
+                    return
+                }
+                MaxClient.forwardMessage(target.id, chatId, ids[index]) { error ->
+                    AndroidUtilities.runOnUIThread {
+                        if (!selectionCallbackValid()) return@runOnUIThread
+                        if (error != null) {
+                            selectionBusy = false
+                            updateSelection()
+                            toast("Не удалось подтвердить пересылку. Сообщение могло быть отправлено — проверьте чат перед повтором.")
+                        } else {
+                            if (selection.contains(ids[index])) selection.toggle(ids[index])
+                            updateSelection()
+                            sendNext(index + 1)
+                        }
+                    }
+                }
+            }
+            sendNext(0)
+        }))
+    }
+
+    private fun confirmDeleteSelection() {
+        if (selectionBusy) return
+        val selected = selectedMessages()
+        if (selected.isEmpty() || selected.size != selection.count) return
+        val context = parentActivity ?: return
+        val ids = selected.map { it.id }
+        val builder = AlertDialog.Builder(context).setTitle("Удалить сообщения?")
+        if (selected.all { it.isOutgoing } && !chat.isSaved) {
+            builder.setItems(arrayOf<CharSequence>("Удалить у всех", "Удалить только у меня")) { _, which -> deleteSelection(ids, which == 0) }
+        } else {
+            builder.setMessage("Сообщения пропадут только у вас.")
+            builder.setPositiveButton("Удалить") { _, _ -> deleteSelection(ids, false) }
+            builder.setNegativeButton("Отмена", null)
+        }
+        showDialog(builder.create())
+    }
+
+    private fun deleteSelection(ids: List<Long>, forEveryone: Boolean) {
+        if (!selectionCallbackValid() || selectionBusy || selection.ids.toSet() != ids.toSet()) return
+        if (forEveryone && (chat.isSaved || selectedMessages().any { !it.isOutgoing })) return
+        selectionBusy = true
+        updateSelection()
+        MaxClient.deleteMessages(chatId, ids, forEveryone) { error ->
+            AndroidUtilities.runOnUIThread {
+                if (!selectionCallbackValid()) return@runOnUIThread
+                selectionBusy = false
+                if (error != null) {
+                    updateSelection()
+                    toast("Не удалось удалить: " + MaxLog.describe(error))
+                } else clearSelection()
+            }
         }
     }
 
@@ -2030,6 +2669,11 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
         }
 
         override fun getItemCount(): Int = rows.size
+
+        override fun onViewRecycled(holder: RecyclerView.ViewHolder) {
+            (holder.itemView as? MessageCell)?.recycleSticker()
+            super.onViewRecycled(holder)
+        }
     }
 
     private fun serviceText(message: MaxMessage): String {
@@ -2065,6 +2709,7 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
     private inner class MessageCell(context: Context) : FrameLayout(context) {
 
         private val bubble = LinearLayout(context)
+        private val botKeyboard = LinearLayout(context)
         private val forward = TextView(context)
         private val author = TextView(context)
         private val quote = LinearLayout(context)
@@ -2072,6 +2717,8 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
         private val quoteText = TextView(context)
         private val media = FrameLayout(context)
         private val image = BackupImageView(context)
+        private val animatedSticker = MaxAnimatedSticker(context)
+        private val roundVideoView = MaxRoundVideoView(context)
         private val mediaBadge = TextView(context)
         private val mediaMeta = MaxBubbles.Meta(context)
         private val fileRow = LinearLayout(context)
@@ -2086,6 +2733,7 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
         private val transcript = TextView(context)
         private val textBox = FrameLayout(context)
         private val body = TextView(context)
+        private val deliveryHint = TextView(context)
         private val meta = MaxBubbles.Meta(context)
         private val reactionsRow = LinearLayout(context)
         private val reactionsBox = FrameLayout(context)
@@ -2132,6 +2780,13 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
 
             image.setRoundRadius(AndroidUtilities.dp(12f))
             media.addView(image, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT.toFloat()))
+            media.addView(animatedSticker, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT.toFloat()))
+            media.addView(roundVideoView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT.toFloat()))
+            media.outlineProvider = object : android.view.ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: android.graphics.Outline) {
+                    outline.setOval(0, 0, view.width, view.height)
+                }
+            }
             mediaBadge.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 13f)
             mediaBadge.setTextColor(0xffffffff.toInt())
             mediaBadge.background = Theme.createRoundRectDrawable(AndroidUtilities.dp(10f), 0x88000000.toInt())
@@ -2207,6 +2862,9 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
             textBox.addView(body, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT.toFloat()))
             textBox.addView(meta, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT.toFloat(), Gravity.BOTTOM or Gravity.END, 0f, 0f, 0f, 0f))
             bubble.addView(textBox, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT))
+            deliveryHint.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 12f)
+            deliveryHint.text = "Доставка не подтверждена. Проверьте чат."
+            bubble.addView(deliveryHint, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0f, 4f, 0f, 1f))
 
             pollBox.orientation = LinearLayout.VERTICAL
             bubble.addView(pollBox, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0f, 2f, 0f, 4f))
@@ -2218,6 +2876,8 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
             reactionsBox.addView(reactionsMeta, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT.toFloat(), Gravity.END or Gravity.BOTTOM, 0f, 0f, 0f, 0f))
             // bottomMargin=4dp — отступ под реакциями внутри пузыря, как в Telegram
             bubble.addView(reactionsBox, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0f, 6f, 0f, 4f))
+            botKeyboard.orientation = LinearLayout.VERTICAL
+            bubble.addView(botKeyboard, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0f, 4f, 0f, 0f))
 
             addView(bubble, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT.toFloat(), Gravity.START, 0f, 0f, 0f, 0f))
 
@@ -2228,6 +2888,13 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
             swipeIcon.background = Theme.createRoundRectDrawable(AndroidUtilities.dp(16f), Theme.getColor(Theme.key_chat_serviceBackground))
             swipeIcon.alpha = 0f
             addView(swipeIcon, LayoutHelper.createFrame(32, 32f, Gravity.END or Gravity.CENTER_VERTICAL, 0f, 0f, 12f, 0f))
+        }
+
+        fun recycleSticker() {
+            animatedSticker.recycle()
+            animatedSticker.visibility = GONE
+            roundVideoView.recycle()
+            roundVideoView.visibility = GONE
         }
 
         fun setSwipe(shift: Float, threshold: Float) {
@@ -2256,13 +2923,21 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
         }
 
         fun bind(message: MaxMessage, showName: Boolean, topNear: Boolean, bottomNear: Boolean) {
+            animatedSticker.recycle()
+            animatedSticker.visibility = GONE
+            roundVideoView.recycle()
+            roundVideoView.visibility = GONE
+            image.visibility = VISIBLE
             swipeAnimator?.cancel()
             applySwipe(0f, 1f)
             val out = message.isOutgoing
             val textColor = Theme.getColor(if (out) Theme.key_chat_messageTextOut else Theme.key_chat_messageTextIn)
+            deliveryHint.visibility = if (message.outboxStatus == MaxOutboxStatus.DELIVERY_UNKNOWN) VISIBLE else GONE
+            deliveryHint.setTextColor(Theme.getColor(Theme.key_text_RedRegular))
             val accent = Theme.getColor(if (out) Theme.key_chat_outReplyNameText else Theme.key_chat_inReplyNameText)
             val secondary = Theme.getColor(if (out) Theme.key_chat_outTimeText else Theme.key_chat_inTimeText)
             val maxWidth = minOf(AndroidUtilities.displaySize.x, AndroidUtilities.displaySize.y) * 78 / 100
+            deliveryHint.maxWidth = maxWidth
             val status = when {
                 !out -> MaxBubbles.Status.NONE
                 message.failed -> MaxBubbles.Status.FAILED
@@ -2301,6 +2976,8 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
 
             // Цитата ответа
             val reply = message.reply
+            quote.setOnClickListener(null)
+            quote.isClickable = false
             if (reply != null) {
                 quote.visibility = VISIBLE
                 quote.background = QuoteDrawable(Theme.getColor(if (out) Theme.key_chat_outReplyLine else Theme.key_chat_inReplyLine))
@@ -2309,12 +2986,18 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
                 quoteText.text = MaxBubbles.emojify(reply.text, quoteText)
                 quoteText.setTextColor(textColor)
                 quoteText.maxWidth = maxWidth - AndroidUtilities.dp(48f)
+                if (reply.messageId > 0L) {
+                    quote.setOnClickListener {
+                        if (selectionCallbackValid()) jumpTo(reply.messageId, reply.time)
+                    }
+                }
             } else {
                 quote.visibility = GONE
             }
 
             // Медиа и файлы
             media.visibility = GONE
+            media.clipToOutline = false
             fileRow.visibility = GONE
             voiceRow.visibility = GONE
             transcript.visibility = GONE
@@ -2325,30 +3008,57 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
                 attach != null && attach.type == "CONTACT" -> bindContact(attach, textColor, accent, secondary, maxWidth)
                 visual && attach != null -> {
                     media.visibility = VISIBLE
-                    val (w, h) = mediaSize(attach, maxWidth - AndroidUtilities.dp(if (mediaOnly) 14f else 28f))
+                    val roundVideo = attach.isVideo && attach.raw.opt("videoType") is Number && attach.raw.optInt("videoType", -1) == 1
+                    val available = maxWidth - AndroidUtilities.dp(if (mediaOnly) 14f else 28f)
+                    val (w, h) = if (roundVideo) minOf(available, AndroidUtilities.dp(220f)).let { it to it } else mediaSize(attach, available)
                     val params = media.layoutParams as LinearLayout.LayoutParams
                     params.width = w
                     params.height = h
                     params.bottomMargin = if (mediaOnly) 0 else AndroidUtilities.dp(4f)
                     media.layoutParams = params
-                    image.setRoundRadius(AndroidUtilities.dp(if (sticker) 0f else 12f))
+                    media.clipToOutline = roundVideo
+                    image.setRoundRadius(AndroidUtilities.dp(if (sticker || roundVideo) 0f else 12f))
                     val stickerId = if (attach.isSticker) attach.raw.optLong("stickerId", 0L) else 0L
-                    val imageUrl = attach.url ?: stickerUrls[stickerId]
-                    MaxImages.bindImage(image, imageUrl, maxOf(w, h), if (sticker) 0 else Theme.getColor(Theme.key_chat_serviceBackground))
-                    if (attach.isSticker && imageUrl == null && stickerId != 0L && loadingStickers.add(stickerId)) {
+                    val metadata = stickerMetadata[stickerId]
+                    val imageUrl = attach.url ?: metadata?.url
+                    if (roundVideo) {
+                        image.visibility = GONE
+                        roundVideoView.visibility = VISIBLE
+                        val boundEpoch = MaxClient.accountEpoch
+                        val boundMessageId = message.id
+                        val boundChatId = chatId
+                        roundVideoView.bind(imageUrl, attach.duration) { callback ->
+                            if (!selectionCallbackValid() || MaxClient.accountEpoch != boundEpoch || boundMessageId <= 0 || selection.count > 0) {
+                                callback(null, IllegalStateException())
+                            } else MaxClient.videoUrl(boundChatId, boundMessageId, attach.videoId, attach.token ?: "") { url, error ->
+                                AndroidUtilities.runOnUIThread {
+                                    if (selectionCallbackValid() && MaxClient.accountEpoch == boundEpoch) callback(url, error)
+                                }
+                            }
+                        }
+                    } else if (attach.isSticker) {
+                        image.visibility = GONE
+                        animatedSticker.visibility = VISIBLE
+                        val lottie = (attach.raw.opt("lottieUrl") as? String)?.takeIf { it.isNotBlank() } ?: metadata?.lottieUrl
+                        animatedSticker.bind(imageUrl, lottie)
+                    } else MaxImages.bindImage(image, imageUrl, maxOf(w, h), Theme.getColor(Theme.key_chat_serviceBackground))
+                    if (attach.isSticker && metadata == null && stickerId != 0L && loadingStickers.add(stickerId)) {
                         MaxClient.stickers(listOf(stickerId)) { items, _ -> AndroidUtilities.runOnUIThread {
+                            if (!selectionCallbackValid()) return@runOnUIThread
                             loadingStickers.remove(stickerId)
-                            if (!destroyed && items.isNotEmpty()) {
-                                stickerUrls[stickerId] = items.first().url
+                            if (items.isNotEmpty()) {
+                                stickerMetadata[stickerId] = items.first()
                                 adapter.notifyDataSetChanged()
                             }
                         } }
                     }
-                    if (attach.isVideo) {
+                    if (attach.isVideo && !roundVideo) {
                         mediaBadge.visibility = VISIBLE
                         mediaBadge.text = "▶  " + MaxMedia.durationText(attach.duration)
+                        media.contentDescription = "Видео, ${MaxMedia.durationText(attach.duration)}"
                     } else {
                         mediaBadge.visibility = GONE
+                        media.contentDescription = null
                     }
                     if (mediaOnly) {
                         mediaMeta.visibility = VISIBLE
@@ -2443,6 +3153,7 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
             }
             bindPoll(message, out, maxWidth)
             bindReactions(message, out, hasReactions)
+            bindBotKeyboard(message)
             if (metaInReactions) {
                 reactionsMeta.visibility = VISIBLE
                 reactionsMeta.bind(message.time, message.edited, status, if (out) MaxBubbles.Mode.OUT else MaxBubbles.Mode.IN)
@@ -2451,7 +3162,7 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
                 reactionsMeta.visibility = GONE
                 (reactionsRow.layoutParams as LayoutParams).rightMargin = 0
             }
-            setBackgroundColor(if (message.id != 0L && message.id == highlightId) Theme.getColor(Theme.key_chat_selectedBackground) else 0)
+            setBackgroundColor(if (selection.contains(message.id) || message.id != 0L && message.id == highlightId) Theme.getColor(Theme.key_chat_selectedBackground) else 0)
 
             val params = bubble.layoutParams as LayoutParams
             params.gravity = if (out) Gravity.END else Gravity.START
@@ -2591,6 +3302,37 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
         }
 
         /** Реакции под текстом — «пилюли» с эмодзи и числом, моя закрашена, как в Telegram. */
+        private fun bindBotKeyboard(message: MaxMessage) {
+            botKeyboard.removeAllViews()
+            val keyboard = MaxBotKeyboard.parse(message.inlineKeyboard)
+            botKeyboard.visibility = if (keyboard == null || keyboard.rows.isEmpty()) GONE else VISIBLE
+            if (keyboard == null) return
+            keyboard.rows.forEachIndexed { rowIndex, buttons ->
+                val row = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+                buttons.forEachIndexed { columnIndex, button ->
+                    val busy = Triple(message.id, rowIndex, columnIndex) in botButtonsBusy
+                    val cell = TextView(context).apply {
+                        text = button.text
+                        setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 14f)
+                        setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText2))
+                        gravity = Gravity.CENTER
+                        maxLines = 2
+                        ellipsize = TextUtils.TruncateAt.END
+                        setPadding(AndroidUtilities.dp(6f), 0, AndroidUtilities.dp(6f), 0)
+                        background = Theme.createRoundRectDrawable(AndroidUtilities.dp(8f), Theme.getColor(Theme.key_listSelector))
+                        isEnabled = !busy
+                        alpha = if (busy) 0.5f else 1f
+                        contentDescription = if (busy) "${button.text}, выполняется" else button.text
+                        setOnClickListener { botButton(message, keyboard, button, rowIndex, columnIndex) }
+                    }
+                    row.addView(cell, LinearLayout.LayoutParams(0, AndroidUtilities.dp(40f), 1f).apply {
+                        if (columnIndex > 0) leftMargin = AndroidUtilities.dp(4f)
+                    })
+                }
+                botKeyboard.addView(row, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 40, 0f, 2f, 0f, 2f))
+            }
+        }
+
         private fun bindReactions(message: MaxMessage, out: Boolean, show: Boolean) {
             val r = message.reactions
             reactionsRow.removeAllViews()
@@ -2614,6 +3356,7 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
                 ))
                 chip.background = Theme.createRoundRectDrawable(AndroidUtilities.dp(14f), if (mine) base else (base and 0x00ffffff) or 0x26000000)
                 chip.setOnClickListener { toggleReaction(message, emoji) }
+                chip.setOnLongClickListener { showReactionDetails(message); true }
                 reactionsRow.addView(chip, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, 26, 0f, 0f, 6f, 0f))
             }
         }
@@ -2686,6 +3429,7 @@ class MaxChatFragment(private val chatId: Long, private val contactId: Long = 0L
         private const val MENU_MUTE = 6
         private const val MENU_CLEAR = 7
         private const val MENU_DELETE_CHAT = 8
+        private const val MENU_SCHEDULED = 9
         private const val MAX_FILE = 100L * 1024 * 1024
 
         private val NAME_COLORS = intArrayOf(

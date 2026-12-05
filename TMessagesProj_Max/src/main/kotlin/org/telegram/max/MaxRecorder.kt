@@ -4,7 +4,9 @@ import android.content.Context
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import org.telegram.messenger.ApplicationLoader
 import org.telegram.messenger.MediaController
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.lang.reflect.Method
 import java.nio.ByteBuffer
@@ -22,6 +24,7 @@ object MaxRecorder {
 
     private const val SAMPLE_RATE = 48_000
     private const val FRAME_BYTES = 1920 // 20 мс моно PCM16 на 48 кГц
+    private const val FRAME_SAMPLES = 960
 
     private var startRecord: Method? = null
     private var writeFrame: Method? = null
@@ -67,7 +70,10 @@ object MaxRecorder {
             MaxLog.e("startRecord упал", e)
             false
         }
-        if (!ok) return false
+        if (!ok) {
+            MaxLog.e("кодировщик не открыл файл ${target.name}")
+            return false
+        }
         val minBuffer = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         val recorder = try {
             AudioRecord(MediaRecorder.AudioSource.MIC, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO,
@@ -78,6 +84,7 @@ object MaxRecorder {
             return false
         }
         if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+            MaxLog.e("микрофон не инициализировался, состояние ${recorder.state}")
             recorder.release()
             safeStop(controller)
             return false
@@ -100,10 +107,14 @@ object MaxRecorder {
         val frame = ByteBuffer.allocateDirect(FRAME_BYTES).order(ByteOrder.nativeOrder())
         val pcm = ByteArray(FRAME_BYTES)
         var filled = 0
+        var emptyReads = 0
         try {
             while (running) {
                 val read = recorder.read(pcm, filled, pcm.size - filled)
-                if (read <= 0) continue
+                if (read <= 0) {
+                    emptyReads++
+                    continue
+                }
                 filled += read
                 if (filled < pcm.size) continue
                 encode(frame, pcm, controller)
@@ -122,6 +133,7 @@ object MaxRecorder {
             }
             recorder.release()
             safeStop(controller)
+            if (emptyReads > 0) MaxLog.i("микрофон: пустых чтений $emptyReads")
         }
     }
 
@@ -130,7 +142,8 @@ object MaxRecorder {
         frame.clear()
         frame.put(pcm, 0, FRAME_BYTES)
         frame.position(0)
-        writeFrame!!.invoke(controller, frame, FRAME_BYTES)
+        val written = writeFrame!!.invoke(controller, frame, FRAME_BYTES) as Int
+        if (written == 0) MaxLog.e("кодировщик отказался писать кадр")
         synchronized(peaks) { peaks.add(peak(frame, FRAME_BYTES)) }
         bytes += FRAME_BYTES
     }
@@ -181,62 +194,184 @@ object MaxRecorder {
                 onDone(null)
                 return@Thread
             }
-            finishOgg(target, total / 2L)
+            val summary = finishOgg(target, total / 2L)
+            val copy = if (MaxLog.isDebuggable) keepForDebug(target) else null
+            MaxLog.i("голосовое: ${duration} мс, PCM $total байт, файл ${target.length()} байт, $summary" +
+                (if (copy != null) ", копия $copy" else ""))
             onDone(Result(target, duration, wave()))
         }.start()
     }
 
     /**
      * Кодировщик Telegram при остановке сбрасывает страницы, но не ставит на последнюю
-     * флаг конца потока и пишет длительность без предварительного пропуска декодера.
-     * Сервер MAX такой файл считает недокачанным и вечно отвечает attachment.not.ready,
-     * поэтому ставим конец потока, точную длительность и пересчитываем CRC страницы.
+     * флаг конца потока, пишет длительность без предварительного пропуска декодера и
+     * кладёт по странице на каждые 20 мс. Сервер MAX такой файл считает недокачанным и
+     * вечно отвечает attachment.not.ready, поэтому пересобираем контейнер так, как это
+     * делает клиент MAX (и Komet): страница заголовка, страница тегов, дальше все
+     * звуковые пакеты в как можно меньше страниц, длительность с предпропуском на каждой,
+     * конец потока на последней. Звук (пакеты libopus) не трогаем.
+     *
+     * Возвращает строку для журнала.
      */
-    private fun finishOgg(file: File, samples: Long) {
-        val bytes = try {
+    private fun finishOgg(file: File, samples: Long): String {
+        val source = try {
             file.readBytes()
         } catch (e: Throwable) {
             MaxLog.e("не прочитать запись для завершения Ogg", e)
-            return
+            return "файл не прочитан"
         }
+        val parsed = try {
+            parseOgg(source)
+        } catch (e: Throwable) {
+            MaxLog.e("не разобрать Ogg", e)
+            return "Ogg не разобран"
+        }
+        if (parsed == null) {
+            MaxLog.e("Ogg не разобран: файл ${source.size} байт")
+            return "Ogg не разобран"
+        }
+        val (packets, serial) = parsed
+        if (packets.size < 3) {
+            MaxLog.e("в записи только ${packets.size} пакетов, звука нет")
+            return "пакетов ${packets.size}"
+        }
+        val head = packets[0]
+        val tags = packets[1]
+        if (head.size < 12 || String(head, 0, 8, Charsets.US_ASCII) != "OpusHead" ||
+            tags.size < 8 || String(tags, 0, 8, Charsets.US_ASCII) != "OpusTags"
+        ) {
+            MaxLog.e("Ogg не Opus: первый пакет ${head.size} байт")
+            return "не Opus"
+        }
+        val preSkip = (head[10].toInt() and 0xFF) or ((head[11].toInt() and 0xFF) shl 8)
+        val audio = packets.subList(2, packets.size)
+        val total = audio.size.toLong() * FRAME_SAMPLES
+        if (samples > 0 && samples != total) MaxLog.i("Ogg: кадров ${audio.size}, было ${samples} сэмплов")
+
+        val out = ByteArrayOutputStream(source.size + 256)
+        var seq = 0
+        out.write(page(0x02, 0L, serial, seq++, listOf(head)))
+        out.write(page(0x00, 0L, serial, seq++, listOf(tags)))
+        var batch = ArrayList<ByteArray>()
+        var segments = 0
+        var written = 0L
+        for (packet in audio) {
+            val need = packet.size / 255 + 1
+            if (batch.isNotEmpty() && segments + need > 255) {
+                out.write(page(0x00, written + preSkip, serial, seq++, batch))
+                batch = ArrayList()
+                segments = 0
+            }
+            batch.add(packet)
+            segments += need
+            written += FRAME_SAMPLES
+        }
+        out.write(page(0x04, total + preSkip, serial, seq, batch))
+        val rebuilt = out.toByteArray()
+        try {
+            file.writeBytes(rebuilt)
+        } catch (e: Throwable) {
+            MaxLog.e("не записать завершённый Ogg", e)
+            return "не записан"
+        }
+        return "страниц ${seq + 1}, пакетов ${audio.size}, предпропуск $preSkip"
+    }
+
+    /** Пакеты Ogg по порядку и номер потока; null — файл не Ogg или обрезан. */
+    private fun parseOgg(bytes: ByteArray): Pair<List<ByteArray>, Int>? {
+        val packets = ArrayList<ByteArray>()
+        val current = ByteArrayOutputStream()
         var offset = 0
-        var last = -1
-        var pages = 0
+        var serial = -1
         while (offset + 27 <= bytes.size) {
             if (bytes[offset] != 'O'.code.toByte() || bytes[offset + 1] != 'g'.code.toByte() ||
                 bytes[offset + 2] != 'g'.code.toByte() || bytes[offset + 3] != 'S'.code.toByte()
-            ) return
+            ) return null
+            if (serial < 0) serial = readInt(bytes, offset + 14)
             val segments = bytes[offset + 26].toInt() and 0xFF
-            if (offset + 27 + segments > bytes.size) return
-            var body = 0
-            for (i in 0 until segments) body += bytes[offset + 27 + i].toInt() and 0xFF
-            val end = offset + 27 + segments + body
-            if (end > bytes.size) return
-            last = offset
-            pages++
-            offset = end
+            if (offset + 27 + segments > bytes.size) return null
+            var body = offset + 27 + segments
+            for (i in 0 until segments) {
+                val size = bytes[offset + 27 + i].toInt() and 0xFF
+                if (body + size > bytes.size) return null
+                current.write(bytes, body, size)
+                body += size
+                if (size < 255) {
+                    packets.add(current.toByteArray())
+                    current.reset()
+                }
+            }
+            offset = body
         }
-        // Нужны хотя бы заголовок, теги и одна страница звука.
-        if (pages < 3 || offset != bytes.size) return
-        val head = 27 + (bytes[26].toInt() and 0xFF)
-        if (head + 12 > bytes.size || String(bytes, head, 8, Charsets.US_ASCII) != "OpusHead") return
-        val preSkip = (bytes[head + 10].toInt() and 0xFF) or ((bytes[head + 11].toInt() and 0xFF) shl 8)
-        bytes[last + 5] = (bytes[last + 5].toInt() or 0x04).toByte()
-        val granule = samples + preSkip
-        for (i in 0 until 8) bytes[last + 6 + i] = ((granule ushr (8 * i)) and 0xFF).toByte()
-        for (i in 22..25) bytes[last + i] = 0
+        if (offset != bytes.size || current.size() > 0 || serial < 0) return null
+        return packets to serial
+    }
+
+    private fun readInt(bytes: ByteArray, at: Int): Int =
+        (bytes[at].toInt() and 0xFF) or ((bytes[at + 1].toInt() and 0xFF) shl 8) or
+            ((bytes[at + 2].toInt() and 0xFF) shl 16) or ((bytes[at + 3].toInt() and 0xFF) shl 24)
+
+    /** Страница Ogg с одним или несколькими пакетами и посчитанным CRC. */
+    private fun page(type: Int, granule: Long, serial: Int, sequence: Int, packets: List<ByteArray>): ByteArray {
+        var segments = 0
+        var body = 0
+        for (packet in packets) {
+            segments += packet.size / 255 + 1
+            body += packet.size
+        }
+        val out = ByteArray(27 + segments + body)
+        out[0] = 'O'.code.toByte()
+        out[1] = 'g'.code.toByte()
+        out[2] = 'g'.code.toByte()
+        out[3] = 'S'.code.toByte()
+        out[5] = type.toByte()
+        for (i in 0 until 8) out[6 + i] = ((granule ushr (8 * i)) and 0xFF).toByte()
+        for (i in 0 until 4) out[14 + i] = ((serial ushr (8 * i)) and 0xFF).toByte()
+        for (i in 0 until 4) out[18 + i] = ((sequence ushr (8 * i)) and 0xFF).toByte()
+        out[26] = segments.toByte()
+        var segPos = 27
+        var bodyPos = 27 + segments
+        for (packet in packets) {
+            var left = packet.size
+            while (left >= 255) {
+                out[segPos++] = 255.toByte()
+                left -= 255
+            }
+            out[segPos++] = left.toByte()
+            System.arraycopy(packet, 0, out, bodyPos, packet.size)
+            bodyPos += packet.size
+        }
+        val crc = crc(out)
+        out[22] = (crc and 0xFF).toByte()
+        out[23] = ((crc ushr 8) and 0xFF).toByte()
+        out[24] = ((crc ushr 16) and 0xFF).toByte()
+        out[25] = ((crc ushr 24) and 0xFF).toByte()
+        return out
+    }
+
+    private fun crc(bytes: ByteArray): Int {
         var crc = 0
-        for (i in last until bytes.size) {
-            crc = (crc shl 8) xor OGG_CRC[((crc ushr 24) xor (bytes[i].toInt() and 0xFF)) and 0xFF]
+        for (b in bytes) {
+            crc = (crc shl 8) xor OGG_CRC[((crc ushr 24) xor (b.toInt() and 0xFF)) and 0xFF]
         }
-        bytes[last + 22] = (crc and 0xFF).toByte()
-        bytes[last + 23] = ((crc ushr 8) and 0xFF).toByte()
-        bytes[last + 24] = ((crc ushr 16) and 0xFF).toByte()
-        bytes[last + 25] = ((crc ushr 24) and 0xFF).toByte()
-        try {
-            file.writeBytes(bytes)
+        return crc
+    }
+
+    /**
+     * Копия записи в общий каталог приложения (Android/data/.../files/voice): оттуда файл
+     * можно забрать по adb и разобрать. Держим последние пять.
+     */
+    private fun keepForDebug(file: File): String? {
+        return try {
+            val root = ApplicationLoader.applicationContext.getExternalFilesDir(null) ?: return null
+            val dir = File(root, "voice").apply { mkdirs() }
+            val copy = File(dir, file.name)
+            file.copyTo(copy, overwrite = true)
+            dir.listFiles()?.sortedBy { it.lastModified() }?.dropLast(5)?.forEach { it.delete() }
+            copy.path
         } catch (e: Throwable) {
-            MaxLog.e("не записать завершённый Ogg", e)
+            MaxLog.e("не сохранить копию записи", e)
+            null
         }
     }
 

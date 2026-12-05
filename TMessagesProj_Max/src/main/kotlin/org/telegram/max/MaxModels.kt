@@ -197,7 +197,7 @@ class MaxAttach(
 }
 
 /** Цитата ответа: на какое сообщение отвечают и что в нём было. */
-class MaxReply(val messageId: Long, val senderId: Long, val text: String)
+class MaxReply(val messageId: Long, val senderId: Long, val text: String, val time: Long = 0L)
 
 /** Сообщение MAX: текст, вложения, ответ или пересылка, служебные события. */
 class MaxMessage(
@@ -216,6 +216,9 @@ class MaxMessage(
     val forwardFrom: String? = null,
     val forwardSenderId: Long = 0L,
     val edited: Boolean = false,
+    val elements: JSONArray = JSONArray(),
+    val inlineKeyboard: JSONObject? = null,
+    val scheduledAt: Long? = null,
 ) {
     /** Локальное, ещё не подтверждённое сервером. */
     @Volatile
@@ -223,6 +226,10 @@ class MaxMessage(
 
     @Volatile
     var failed: Boolean = false
+
+    /** Локальное отображение записи очереди; серверные сообщения не помечаются. */
+    var outboxStatus: MaxOutboxStatus? = null
+    var outboxSynthetic: Boolean = false
 
     /** Реакции: счётчики и моя. Меняются пушем 155 и ответом на свою реакцию. */
     @Volatile
@@ -242,11 +249,14 @@ class MaxMessage(
 
     /** Ключ для поиска дублей: у локального есть только cid, у пришедшего — id. */
     fun sameAs(other: MaxMessage): Boolean =
-        (id != 0L && id == other.id) || (cid != 0L && cid == other.cid)
+        (id != 0L && id == other.id) ||
+            (cid != 0L && cid == other.cid && senderId != 0L && senderId == other.senderId &&
+                (id == 0L || other.id == 0L))
 
     /** Копия с новым текстом — для локальной правки. */
     fun withText(newText: String): MaxMessage =
-        MaxMessage(id, cid, senderId, newText, time, attachLabel, isService, attaches, reply, forwardFrom, forwardSenderId, true)
+        MaxMessage(id, cid, senderId, newText, time, attachLabel, isService, attaches, reply, forwardFrom, forwardSenderId, true,
+            JSONArray(elements.toString()), inlineKeyboard?.let { JSONObject(it.toString()) }, scheduledAt)
             .also { it.reactions = reactions }
 
     companion object {
@@ -260,10 +270,14 @@ class MaxMessage(
             val content = if (linkType == "FORWARD") link?.optJSONObject("message") ?: json else json
             val attachArray = content.optJSONArray("attaches")
             val attaches = ArrayList<MaxAttach>()
+            var inlineKeyboard: JSONObject? = null
             if (attachArray != null) {
                 for (i in 0 until attachArray.length()) {
                     val a = attachArray.optJSONObject(i) ?: continue
-                    if (a.optString("_type", "").uppercase() == "INLINE_KEYBOARD") continue
+                    if (a.optString("_type", "").uppercase() == "INLINE_KEYBOARD") {
+                        inlineKeyboard = JSONObject(a.toString())
+                        continue
+                    }
                     attaches.add(MaxAttach.parse(a))
                 }
             }
@@ -272,7 +286,8 @@ class MaxMessage(
             if (linkType == "REPLY") {
                 val m = link?.optJSONObject("message")
                 val mid = m?.optString("id", "")?.toLongOrNull() ?: link?.optLong("messageId", 0L) ?: 0L
-                reply = MaxReply(mid, m?.optLong("sender", 0L) ?: 0L, m?.let { parse(it)?.displayText } ?: "Сообщение")
+                reply = MaxReply(mid, m?.optLong("sender", 0L) ?: 0L,
+                    m?.let { parse(it)?.displayText } ?: "Сообщение", m?.optLong("time", 0L) ?: 0L)
             }
             var forwardFrom: String? = null
             var forwardSender = 0L
@@ -293,6 +308,9 @@ class MaxMessage(
                 forwardFrom = forwardFrom,
                 forwardSenderId = forwardSender,
                 edited = json.optString("status", "").uppercase() == "EDITED",
+                elements = content.optJSONArray("elements")?.let { JSONArray(it.toString()) } ?: JSONArray(),
+                inlineKeyboard = inlineKeyboard,
+                scheduledAt = json.optJSONObject("delayedAttributes")?.optLong("timeToFire")?.takeIf { it > 0L },
             )
             parsed.reactions = MaxReactions.parse(json.optJSONObject("reactionInfo"))
             return parsed

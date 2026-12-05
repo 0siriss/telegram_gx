@@ -41,6 +41,12 @@ class MaxDialogsFragment(
     private var fab: FragmentFloatingButton? = null
     private var moreItem: ActionBarMenuItem? = null
     private var started = false
+    private var authBootstrapped = false
+    private var authBootstrapOperation = 0
+    private var bootstrapReconnect = false
+    private var destroyed = false
+    private var logoutBusy = false
+    private var logoutOperation = 0
 
     private lateinit var chatsList: RecyclerListView
     private lateinit var contactsList: RecyclerListView
@@ -255,7 +261,11 @@ class MaxDialogsFragment(
 
         fragmentView = frame
         selectTab(TAB_CHATS)
-        checkLoginState()
+        loginStub?.visibility = View.GONE
+        fab?.visibility = View.GONE
+        moreItem?.visibility = View.GONE
+        searchItem?.visibility = View.GONE
+        bootstrapAuth()
         return frame
     }
 
@@ -304,8 +314,20 @@ class MaxDialogsFragment(
     }
 
     /** Показывает либо приглашение войти, либо чаты; при первом показе чатов поднимает связь. */
+    private fun bootstrapAuth() {
+        val operation = ++authBootstrapOperation
+        MaxClient.readAuthState { state -> AndroidUtilities.runOnUIThread {
+            if (destroyed || operation != authBootstrapOperation) return@runOnUIThread
+            bootstrapReconnect = state.canReconnect
+            authBootstrapped = true
+            checkLoginState()
+            updateUi()
+        } }
+    }
+
     private fun checkLoginState() {
-        val loggedIn = MaxClient.isLoggedIn
+        if (!authBootstrapped) return
+        val loggedIn = MaxClient.isLoggedIn || bootstrapReconnect
         loginStub?.visibility = if (loggedIn) View.GONE else View.VISIBLE
         fab?.visibility = if (loggedIn && pick == null) View.VISIBLE else View.GONE
         moreItem?.visibility = if (loggedIn && pick == null) View.VISIBLE else View.GONE
@@ -459,6 +481,9 @@ class MaxDialogsFragment(
     }
 
     override fun onFragmentDestroy() {
+        destroyed = true
+        authBootstrapOperation++
+        logoutOperation++
         MaxClient.removeListener(this)
         AndroidUtilities.cancelRunOnUIThread(typingTicker)
         super.onFragmentDestroy()
@@ -933,18 +958,38 @@ class MaxDialogsFragment(
     }
 
     private fun confirmLogout() {
+        if (destroyed || logoutBusy) return
         val context = parentActivity ?: return
         showDialog(
             AlertDialog.Builder(context)
                 .setTitle("Выйти из MAX")
                 .setMessage("Аккаунт MAX будет отключён на этом устройстве. Telegram это не затронет.")
                 .setPositiveButton("Выйти") { _, _ ->
-                    MaxClient.logout()
-                    if (inTab) checkLoginState() else finishFragment()
+                    performLogout()
                 }
                 .setNegativeButton("Отмена", null)
                 .create()
         )
+    }
+
+    private fun performLogout() {
+        if (destroyed || logoutBusy) return
+        logoutBusy = true
+        val operation = ++logoutOperation
+        MaxClient.logout { error -> AndroidUtilities.runOnUIThread {
+            if (destroyed || operation != logoutOperation) return@runOnUIThread
+            logoutBusy = false
+            if (error == null) {
+                bootstrapReconnect = false
+                if (inTab) checkLoginState() else finishFragment()
+            } else {
+                val context = parentActivity ?: return@runOnUIThread
+                showDialog(AlertDialog.Builder(context).setTitle("Не удалось выйти")
+                    .setMessage("Не удалось сохранить выход. Отправка отключена. Повторите завершение выхода.")
+                    .setPositiveButton("Повторить") { _, _ -> performLogout() }
+                    .setNegativeButton("Отмена", null).create())
+            }
+        } }
     }
 
     private inner class ChatsAdapter : RecyclerListView.SelectionAdapter() {
