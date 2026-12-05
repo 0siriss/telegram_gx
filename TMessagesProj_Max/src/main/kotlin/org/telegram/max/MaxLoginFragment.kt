@@ -217,7 +217,7 @@ class MaxLoginFragment(private val fromTab: Boolean = false, pendingChatId: Long
             retirementNotice.text = if (reconnectable) "На этом устройстве сохранён аккаунт MAX."
             else if (state.phase == MaxAuthOwnershipPhase.RETIREMENT_REQUIRED)
                 "Предыдущий выход не завершён. Завершите выход, чтобы продолжить вход."
-            else "Не удалось прочитать данные входа. Для продолжения завершите локальный вход."
+            else "Не удалось прочитать данные входа. Для продолжения завершите локальный выход."
             done()
         } }
     }

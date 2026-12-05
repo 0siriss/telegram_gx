@@ -9,7 +9,7 @@ object MaxCache {
     private val owner: MaxNamespaceCache? by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         try {
             val context = ApplicationLoader.applicationContext ?: return@lazy null
-            MaxNamespaceCache.create(File(File(context.filesDir, "max_cache"), "login_instances"))
+            MaxNamespaceCache.create(File(File(context.filesDir.canonicalFile, "max_cache"), "login_instances"))
         } catch (_: Throwable) { null }
     }
 

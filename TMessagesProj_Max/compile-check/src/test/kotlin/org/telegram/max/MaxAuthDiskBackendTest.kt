@@ -7,6 +7,23 @@ import java.nio.file.Files
 import java.util.UUID
 
 class MaxAuthDiskBackendTest {
+    @Test fun aliasedAppDirectoryAllowsLegacyLoginAndExplicitRetirement() {
+        val parent = Files.createTempDirectory("auth-app-dir").toFile()
+        try {
+            val aliasedParent = File(parent, ".")
+            assertNotEquals(aliasedParent.absoluteFile, aliasedParent.canonicalFile)
+            val root = MaxAuthRuntime.authDirectory(aliasedParent)
+            val backend = MaxAuthDiskBackend(root, { "legacy-token" }, FakeOps())
+            val owner = MaxAuthOwnership(backend) { UUID.randomUUID().toString() }
+            owner.initialize()
+            assertEquals("legacy-token", (backend.readAuth() as MaxAuthSnapshot.MigratedToken).token)
+            assertTrue(owner.completeRetirement())
+            assertEquals(MaxAuthSnapshot.SignedOut, backend.readAuth())
+        } finally {
+            parent.deleteRecursively()
+        }
+    }
+
     @Test fun writesSyncTempBeforeRenameBeforeDirectorySync() = withBackend { root, ops, backend ->
         backend.writeAuth(active())
         assertTrue(ops.events.any { it.startsWith("writeSync:.$AUTH_FILE.") })

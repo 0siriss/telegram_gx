@@ -1779,7 +1779,7 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
         }
         val context = org.telegram.messenger.ApplicationLoader.applicationContext
             ?: throw IllegalStateException("Application context unavailable")
-        val directory = MaxTextOutboxSupport.directory(context.noBackupFilesDir, namespace)
+        val directory = MaxTextOutboxSupport.directory(context.noBackupFilesDir.canonicalFile, namespace)
         val media = MaxMediaSnapshots(File(directory, "media"))
         val store = MaxOutboxStore(directory)
         val journal = MaxOutboxJournal(MaxOutboxCore(), store, expectedAccountId = accountId)

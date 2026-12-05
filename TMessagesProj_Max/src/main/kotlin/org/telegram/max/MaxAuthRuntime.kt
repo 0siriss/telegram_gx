@@ -93,9 +93,14 @@ object MaxAuthRuntime {
             ?: throw IllegalStateException("Application context unavailable")
         val preferences = context.getSharedPreferences("max_account", Context.MODE_PRIVATE)
         val backend = MaxAuthDiskBackend(
-            File(context.noBackupFilesDir, "max_auth"),
+            authDirectory(context.noBackupFilesDir),
             { preferences.getString("token", null) }
         )
         return MaxAuthOwnership(backend) { UUID.randomUUID().toString() }.also { it.initialize() }
     }
+
+    // Android may expose the app directory through /data/user/0 rather than /data/data.
+    // Resolve only the Android-provided parent. The backend still rejects a redirected child.
+    internal fun authDirectory(noBackupFilesDir: File): File =
+        File(noBackupFilesDir.canonicalFile, "max_auth")
 }
