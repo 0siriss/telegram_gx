@@ -38,6 +38,9 @@ public class MaxSection {
         /** Переписка с чатом MAX, например из уведомления. Null, если вход не выполнен. */
         BaseFragment createChatFragment(long chatId);
 
+        /** Выбор получателя MAX для системного ACTION_SEND. */
+        BaseFragment createShareFragment(Intent intent);
+
         /** Непрочитанные для счётчика. Ноль, если вход не выполнен. */
         int getUnreadCount();
     }
@@ -72,6 +75,10 @@ public class MaxSection {
 
     public static BaseFragment createChatFragment(long chatId) {
         return provider == null ? null : provider.createChatFragment(chatId);
+    }
+
+    public static BaseFragment createShareFragment(Intent intent) {
+        return provider == null || intent == null ? null : provider.createShareFragment(new Intent(intent));
     }
 
     public static int getUnreadCount() {

@@ -1,5 +1,6 @@
 package org.telegram.max
 
+import android.content.Intent
 import org.telegram.messenger.MaxSection
 import org.telegram.ui.ActionBar.BaseFragment
 
@@ -21,6 +22,19 @@ class MaxSectionProviderImpl : MaxSection.Provider {
         MaxClient.restoreFromCache()
         MaxClient.start { }
         return MaxChatFragment(chatId)
+    }
+
+    override fun createShareFragment(intent: Intent): BaseFragment {
+        val shareIntent = Intent(intent)
+        if (!MaxClient.isLoggedIn) return MaxShareLoginFragment()
+        val epoch = MaxClient.accountEpoch
+        lateinit var picker: MaxDialogsFragment
+        picker = MaxDialogsFragment(pick = { chat ->
+            if (MaxClient.isLoggedIn && epoch == MaxClient.accountEpoch) {
+                picker.presentFragment(MaxChatFragment(chat.id, incomingShare = Intent(shareIntent)))
+            }
+        })
+        return picker
     }
 
     override fun getUnreadCount(): Int = if (MaxClient.isLoggedIn) MaxClient.chats.sumOf { it.unread } else 0

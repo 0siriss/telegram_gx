@@ -218,6 +218,9 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
         fun onReactionsChanged(chatId: Long, messageId: Long, reactions: MaxReactions?) {}
         fun onStoriesChanged() {}
         fun onPollChanged(chatId: Long, messageId: Long) {}
+        /** Comment-thread updates are separate from the channel's ordinary message stream. */
+        fun onCommentReceived(chatId: Long, postId: Long, message: MaxMessage) {}
+        fun onCommentsInfoChanged(chatId: Long, counts: Map<Long, Int>) {}
         fun onTextOutboxChanged(chatId: Long) {}
         fun onStateChanged() {}
         /** Успешный вход новой сессии, включая переподключение. */
@@ -1510,6 +1513,76 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
         }
     }
 
+    /** Loads thread history (opcode 49) without merging comments into the channel cache. */
+    fun loadComments(chatId: Long, postId: Long, fromTime: Long, onResult: (List<MaxMessage>?, Throwable?) -> Unit) {
+        val epoch = accountEpoch
+        io {
+            try {
+                require(postId != 0L) { "Missing post id" }
+                val payload = JSONObject().put("chatId", chatId).put("postId", postId)
+                    .put("from", fromTime).put("forward", 30).put("backward", 0).put("getMessages", true)
+                val answer = JSONObject(requestOnce(OP_CHAT_HISTORY, payload, epoch))
+                onResult(MaxMessage.parseList(answer.optJSONArray("messages")), null)
+            } catch (e: Throwable) {
+                onResult(null, e)
+            }
+        }
+    }
+
+    /** Requests comment totals for the supplied channel post ids (opcode 91). */
+    fun loadCommentsInfo(chatId: Long, postIds: List<Long>, onResult: (Map<Long, Int>?, Throwable?) -> Unit) {
+        val epoch = accountEpoch
+        io {
+            try {
+                if (postIds.isEmpty()) { onResult(emptyMap(), null); return@io }
+                val answer = JSONObject(requestOnce(91, JSONObject().put("chatId", chatId).put("postIds", JSONArray(postIds)), epoch))
+                val counts = linkedMapOf<Long, Int>()
+                val updates = answer.optJSONArray("commentsInfoUpdates")
+                if (updates != null) for (index in 0 until updates.length()) {
+                    val update = updates.optJSONObject(index) ?: continue
+                    val postId = update.optString("postId", "").toLongOrNull() ?: update.optLong("postId", 0L)
+                    val info = update.optJSONObject("commentsInfo") ?: continue
+                    val count = info.optString("totalCount", "").toIntOrNull() ?: info.optInt("totalCount", -1)
+                    if (postId in postIds && count >= 0) counts[postId] = count
+                }
+                onResult(counts, null)
+            } catch (e: Throwable) { onResult(null, e) }
+        }
+    }
+
+    /** Sends exactly once: opcode 64 is non-idempotent and a retry can duplicate a comment. */
+    fun sendComment(chatId: Long, postId: Long, text: String, replyTo: MaxMessage?, onResult: (MaxMessage?, Throwable?) -> Unit) {
+        val epoch = accountEpoch
+        io {
+            try {
+                require(postId != 0L && text.isNotBlank()) { "Comment and post are required" }
+                val message = JSONObject().put("text", text).put("cid", -System.currentTimeMillis())
+                    .put("elements", JSONArray()).put("attaches", JSONArray())
+                if (replyTo != null) message.put("link", JSONObject().put("type", "REPLY").put("chatId", chatId)
+                    .put("postId", postId).put("messageId", replyTo.id))
+                val answer = JSONObject(requestOnce(OP_MSG_SEND, JSONObject().put("chatId", chatId).put("postId", postId)
+                    .put("message", message).put("notify", true), epoch))
+                val sent = MaxMessage.parse(answer.optJSONObject("message"))
+                check(sent != null) { "Comment response has no message" }
+                onResult(sent, null)
+            } catch (e: Throwable) { onResult(null, e) }
+        }
+    }
+
+    internal fun loadHistoryAround(chatId: Long, time: Long, expectedEpoch: Long,
+                                   onResult: (List<MaxMessage>?, Throwable?) -> Unit) {
+        io {
+            try {
+                val payload = JSONObject().put("chatId", chatId).put("from", time)
+                    .put("forward", 15).put("backward", 15).put("getMessages", true)
+                val answer = JSONObject(requestOnce(OP_CHAT_HISTORY, payload, expectedEpoch))
+                onResult(MaxMessage.parseList(answer.optJSONArray("messages")), null)
+            } catch (error: Exception) {
+                onResult(null, error)
+            }
+        }
+    }
+
     /**
      * Отправка текста, при [replyTo] — ответом. [local] — уже показанное сообщение с тем
      * же cid; в ответ приходит подтверждённое сервером, экран заменяет им локальное.
@@ -1544,6 +1617,11 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
         onResult: (MaxOutboxRecord?, Throwable?) -> Unit,
     ) = enqueueTextIntent(chatId, expectedEpoch,
         MaxOutboxIntent(text, elements.toString(), replyId, scheduledAt = scheduledAt), onResult)
+
+    fun enqueueSticker(chatId: Long, expectedEpoch: Long, stickerId: Long, replyId: Long?,
+                       onResult: (MaxOutboxRecord?, Throwable?) -> Unit) =
+        enqueueTextIntent(chatId, expectedEpoch, MaxOutboxIntent("", replyId = replyId,
+            attachments = listOf(MaxOutboxAttachment("STICKER", "sticker", stickerId))), onResult)
 
     private fun enqueueTextIntent(
         chatId: Long,
@@ -1588,6 +1666,9 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
         val selected = items.map { it.copy(wave = it.wave?.copyOf()) }
         submitTextOutbox(onResult) { complete ->
             require(selected.size in 1..10)
+            // A photo-only preview is one durable album intent. Mixed selections keep
+            // their current per-item sends, so photos never absorb video/file items.
+            val photoAlbum = selected.all { it.kind == "PHOTO" }
             val runtime = textOutboxRuntime(expectedEpoch, create = true)
             armTextOutboxForNewSend(expectedEpoch)
             val directory = textOutboxRuntimeDirectory ?: error("Outbox path unavailable")
@@ -1596,7 +1677,19 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
             sweepOutboxMedia(runtime, snapshots)
             val retained = runtime.snapshot()
             val additions = try {
-                selected.mapIndexed { index, item ->
+                if (photoAlbum) {
+                    val attachments = selected.map { item ->
+                        checkMediaOutboxOwner(runtime)
+                        val name = item.fileName?.takeIf { it.isNotBlank() && it.length <= 255 &&
+                            it != "." && it != ".." && it.none { char -> char == '/' || char == '\\' || char.isISOControl() } }
+                        val staged = snapshots.stage(runtime.accountId, item.open(), 200L * 1024 * 1024)
+                        MaxOutboxAttachment("PHOTO", staged.ref, fileName = name)
+                    }
+                    val cid = MaxTextOutboxSupport.reserveCid(checkNotNull(directory.parentFile), retained, System.currentTimeMillis())
+                    listOf(MaxOutboxKey(runtime.accountId, chatId, cid) to MaxOutboxIntent(
+                        text = caption, replyId = replyId, attachments = attachments,
+                    ))
+                } else selected.mapIndexed { index, item ->
                     checkMediaOutboxOwner(runtime)
                     if (item.kind == "AUDIO") {
                         require(item.durationMs != null && item.durationMs > 0L && item.wave?.size == 80 &&
@@ -1785,8 +1878,11 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
         val journal = MaxOutboxJournal(MaxOutboxCore(), store, expectedAccountId = accountId)
         val runtime = MaxOutboxRuntime(namespace, accountId, expectedEpoch, journal,
             object : MaxOutboxTransport {
+                override fun prepare(record: MaxOutboxRecord): (MaxOutboxRecord, () -> Boolean) -> MaxOutboxTransport.Result =
+                    prepareOutboxSend(identity, media, record)
+
                 override fun send(record: MaxOutboxRecord, finalAdmission: () -> Boolean): MaxOutboxTransport.Result =
-                    sendOutboxOnce(identity, media, record, finalAdmission)
+                    prepare(record)(record, finalAdmission)
             }, runtimeAdmission = {
                 !authRetirementPending && accountEpoch == identity.epoch &&
                     MaxAuthRuntime.namespace == identity.namespace && MaxAuthRuntime.accountId == identity.accountId &&
@@ -1895,51 +1991,80 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
     }
 
     @OptIn(ExperimentalStdlibApi::class)
-    private fun sendOutboxOnce(
+    private fun prepareOutboxSend(
         identity: TextOutboxIdentity,
         media: MaxMediaSnapshots,
         record: MaxOutboxRecord,
-        finalAdmission: () -> Boolean,
-    ): MaxOutboxTransport.Result {
+    ): (MaxOutboxRecord, () -> Boolean) -> MaxOutboxTransport.Result {
         val live = synchronized(authAdmissionLock) {
             val captured = session
-            if (captured == null || !authorized || !healthy(captured) || authRetirementPending ||
-                accountEpoch != identity.epoch || MaxAuthRuntime.namespace != identity.namespace ||
-                MaxAuthRuntime.accountId != identity.accountId) return MaxOutboxTransport.Result(false)
+            check(captured != null && isOutboxSessionCurrent(identity, captured)) { "Соединение MAX изменилось" }
             pinSessionLocked(captured)
             captured
         }
         try {
-            require(record.intent.attachments.size <= 1)
+            require(record.intent.attachments.size <= 10 &&
+                (record.intent.attachments.size <= 1 || record.intent.attachments.all { it.kind == "PHOTO" })) {
+                "Only photo albums can contain multiple outbox attachments"
+            }
             val scheduledAt = record.intent.scheduledAt
-            val attachment = record.intent.attachments.singleOrNull()
+            val attachmentsToSend = record.intent.attachments
+            val attachment = attachmentsToSend.singleOrNull()
             val retry = outboxMediaRetry
             outboxMediaRetry = null
-            if (retry != null && (retry.live !== live || retry.key != record.key)) return MaxOutboxTransport.Result(false)
+            check(retry == null || (retry.live === live && retry.key == record.key)) { "Соединение MAX изменилось" }
             val wire = retry?.wire ?: run {
                 val elements = record.intent.elementsJson?.let(::JSONArray) ?: JSONArray()
                 val attachments = JSONArray()
-                if (attachment != null) {
-                    val data = media.resolve(identity.accountId, attachment.localRef).readBytes()
-                    attachments.put(uploadMediaAttachment(attachment.kind, attachment.fileName, data, identity.epoch, live,
-                        attachment.durationMs, attachment.wave?.hexToByteArray()))
+                if (attachment?.kind == "STICKER") {
+                    val stickerId = checkNotNull(attachment.stickerId)
+                    require(stickerId > 0L)
+                    attachments.put(JSONObject().put("_type", "STICKER").put("stickerId", stickerId))
+                } else {
+                    attachmentsToSend.forEach { item ->
+                        val data = media.resolve(identity.accountId, item.localRef).readBytes()
+                        attachments.put(uploadMediaAttachment(item.kind, item.fileName, data, identity.epoch, live,
+                            item.durationMs, item.wave?.hexToByteArray()))
+                    }
                 }
                 val payload = MaxMessagePayloads.message(record.key.chatId, record.key.cid, record.intent.text,
                     elements, attachments, record.intent.replyId, scheduledAt)
-                if (attachment?.kind in setOf("VIDEO", "AUDIO")) {
+                if (attachmentsToSend.any { it.kind in setOf("VIDEO", "AUDIO") }) {
                     payload.getJSONObject("message").put("isLive", false).put("detectShare", false)
                 }
                 payload.toString()
             }
-            val admitted = synchronized(authAdmissionLock) {
-                session === live && accountEpoch == identity.epoch && authorized && !authRetirementPending &&
-                    healthy(live) && (scheduledAt == null || scheduledAt > System.currentTimeMillis()) && finalAdmission()
+            return { flight, finalAdmission -> sendPreparedOutbox(identity, live, flight, wire, finalAdmission) }
+        } finally {
+            unpinSession(live)
+        }
+    }
+
+    private fun isOutboxSessionCurrent(identity: TextOutboxIdentity, live: Session): Boolean =
+        session === live && authorized && healthy(live) && !authRetirementPending &&
+            accountEpoch == identity.epoch && MaxAuthRuntime.namespace == identity.namespace &&
+            MaxAuthRuntime.accountId == identity.accountId
+
+    private fun sendPreparedOutbox(
+        identity: TextOutboxIdentity,
+        live: Session,
+        record: MaxOutboxRecord,
+        wire: String,
+        finalAdmission: () -> Boolean,
+    ): MaxOutboxTransport.Result {
+        val scheduledAt = record.intent.scheduledAt
+        synchronized(authAdmissionLock) {
+            if (!isOutboxSessionCurrent(identity, live) ||
+                (scheduledAt != null && scheduledAt <= System.currentTimeMillis()) || !finalAdmission()) {
+                return MaxOutboxTransport.Result(false)
             }
-            if (!admitted) return MaxOutboxTransport.Result(false)
+            pinSessionLocked(live)
+        }
+        try {
             val answer = try {
                 JSONObject(live.blocking.requestJson(OP_MSG_SEND, wire))
             } catch (error: ru.kolibri.KolibriException) {
-                if (attachment?.kind in setOf("VIDEO", "ROUND_VIDEO", "AUDIO") &&
+                if (record.intent.attachments.any { it.kind in setOf("VIDEO", "ROUND_VIDEO", "AUDIO") } &&
                     error.message?.contains("errors.process.attachment.video.not.ready") == true) {
                     outboxMediaRetry = OutboxMediaRetry(record.key, live, wire)
                     return MaxOutboxTransport.Result(true, rejectedBeforeDelivery = true)
@@ -3016,8 +3141,58 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
         }
     }
 
-    data class StickerPack(val name: String, val ids: List<Long>, val id: Long = 0L, val favorite: Boolean = false)
-    data class Sticker(val id: Long, val url: String, val lottieUrl: String? = null, val setId: Long = 0L)
+    data class StickerPack(val name: String, val ids: List<Long>, val id: Long = 0L, val favorite: Boolean = false,
+                           val link: String? = null)
+    data class Sticker(val id: Long, val url: String, val lottieUrl: String? = null, val setId: Long = 0L,
+                       val tags: List<String> = emptyList())
+
+    private fun stickerPack(raw: JSONObject, favorite: Boolean = false): StickerPack? {
+        val id = raw.optLong("id").takeIf { it > 0L } ?: return null
+        val stickers = raw.optJSONArray("stickers") ?: JSONArray()
+        val ids = (0 until stickers.length()).map { stickers.optLong(it) }.filter { it > 0L }
+        return StickerPack(raw.optString("name", "Стикеры"), ids, id, favorite,
+            MaxBotKeyboard.safeUrl(raw.optString("link")))
+    }
+
+    fun resolveStickerPack(link: String, onResult: (StickerPack?, Throwable?) -> Unit) {
+        val epoch = accountEpoch
+        io {
+            try {
+                val path = stickerPackPath(link) ?: error("Некорректная ссылка на набор")
+                val answer = JSONObject(requestOnce(OP_LINK_INFO, JSONObject().put("link", path), epoch))
+                val pack = answer.optJSONObject("stickerSet")?.let { stickerPack(it) } ?: error("Набор не найден")
+                onResult(pack, null)
+            } catch (error: Exception) { onResult(null, error) }
+        }
+    }
+
+    internal fun stickerPackPath(link: String): String? {
+        val value = link.trim()
+        val uri = runCatching { java.net.URI(if ("://" in value) value else "https://$value") }.getOrNull()
+            ?: return null
+        if (uri.scheme.lowercase() !in setOf("https", "http", "max") ||
+            uri.host?.lowercase() !in setOf("max.ru", "www.max.ru") || uri.userInfo != null) return null
+        val segments = uri.path.trim('/').split('/')
+        if (segments.size != 2 || !segments.first().equals("stickerset", ignoreCase = true) ||
+            segments[1].isBlank()) return null
+        return "stickerset/${segments[1]}"
+    }
+
+    fun stickerPackById(setId: Long, onResult: (StickerPack?, Throwable?) -> Unit) {
+        val epoch = accountEpoch
+        io {
+            try {
+                require(setId > 0L)
+                val payload = JSONObject().put("type", "STICKER_SET").put("ids", JSONArray().put(setId))
+                val answer = JSONObject(requestOnce(28, payload, epoch))
+                val packs = answer.optJSONArray("stickerSets") ?: error("Набор не найден")
+                val pack = (0 until packs.length()).asSequence().mapNotNull { packs.optJSONObject(it) }
+                    .firstOrNull { it.optLong("id") == setId }?.let { stickerPack(it) }
+                    ?: error("Набор не найден")
+                onResult(pack, null)
+            } catch (error: Exception) { onResult(null, error) }
+        }
+    }
 
     fun stickerPacks(onResult: (List<StickerPack>, Throwable?) -> Unit) {
         io {
@@ -3056,10 +3231,8 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
                     val byId = HashMap<Long, StickerPack>()
                     for (i in 0 until arr.length()) {
                         val pack = arr.optJSONObject(i) ?: continue
-                        val stickers = pack.optJSONArray("stickers") ?: JSONArray()
-                        val stickerIds = (0 until stickers.length()).map { stickers.optLong(it) }.filter { it != 0L }
                         val id = pack.optLong("id")
-                        byId[id] = StickerPack(pack.optString("name", "Стикеры"), stickerIds, id, id in favorites)
+                        stickerPack(pack, id in favorites)?.let { byId[id] = it }
                     }
                     batch.mapNotNullTo(packs) { byId[it] }
                 }
@@ -3079,8 +3252,12 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
                         val item = arr.optJSONObject(i) ?: continue
                         val id = item.optLong("id")
                         val url = item.optString("url", "")
-                        if (id != 0L && url.isNotEmpty()) found[id] = Sticker(id, url,
-                            item.optString("lottieUrl", "").ifEmpty { null }, item.optLong("setId"))
+                        val lottie = item.optString("lottieUrl").ifEmpty { null }
+                        val tags = item.optJSONArray("tags")
+                        if (id > 0L && (url.isNotEmpty() || lottie != null)) found[id] = Sticker(id, url,
+                            lottie, item.optLong("setId"), tags?.let { values ->
+                                (0 until values.length()).mapNotNull { values.opt(it) as? String }
+                            }.orEmpty())
                     }
                 }
                 onResult(ids.mapNotNull { found[it] }, null)
@@ -3537,9 +3714,38 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
             val chatId = body.optLong("chatId", 0L)
             when (opcode) {
                 159 -> applyProfile(body)
-                PUSH_MESSAGE -> MaxMessage.parse(body.optJSONObject("message"))?.let {
-                    correlateTextOutboxPush(chatId, it, live, generation, epoch)
-                    if (it.scheduledAt?.let { time -> time > System.currentTimeMillis() } != true) onIncoming(chatId, it)
+                91 -> {
+                    // Counts identify posts but do not identify their chats individually.
+                    // Use the push's explicit chatId; never guess one from a post id or open screen.
+                    if (chatId == 0L || !isCurrentLogin(live, generation, epoch)) return
+                    val updates = body.optJSONArray("commentsInfoUpdates") ?: return
+                    val counts = linkedMapOf<Long, Int>()
+                    for (index in 0 until updates.length()) {
+                        val update = updates.optJSONObject(index) ?: continue
+                        val postId = update.optString("postId", "").toLongOrNull() ?: update.optLong("postId", 0L)
+                        val info = update.optJSONObject("commentsInfo") ?: continue
+                        val count = info.optString("totalCount", "").toIntOrNull() ?: info.optInt("totalCount", -1)
+                        if (postId != 0L && count >= 0) counts[postId] = count
+                    }
+                    if (counts.isNotEmpty()) forEachListener { it.onCommentsInfoChanged(chatId, counts) }
+                }
+                PUSH_MESSAGE -> {
+                    val rawMessage = body.optJSONObject("message") ?: return
+                    val link = rawMessage.optJSONObject("link")
+                    val postId = body.optString("postId", "").toLongOrNull()
+                        ?: link?.optString("postId", "")?.toLongOrNull()
+                        ?: rawMessage.optString("postId", "").toLongOrNull()
+                    if (postId != null && postId != 0L) {
+                        // A comment belongs to a thread; never let it enter the channel timeline/cache.
+                        MaxMessage.parse(rawMessage)?.let { comment ->
+                            if (isCurrentLogin(live, generation, epoch)) {
+                                forEachListener { it.onCommentReceived(chatId, postId, comment) }
+                            }
+                        }
+                    } else MaxMessage.parse(rawMessage)?.let {
+                        correlateTextOutboxPush(chatId, it, live, generation, epoch)
+                        if (it.scheduledAt?.let { time -> time > System.currentTimeMillis() } != true) onIncoming(chatId, it)
+                    }
                 }
                 PUSH_TYPING -> {
                     val userId = body.optLong("userId", 0L)

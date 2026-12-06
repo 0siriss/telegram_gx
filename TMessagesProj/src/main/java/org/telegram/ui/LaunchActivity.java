@@ -262,6 +262,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
 public class LaunchActivity extends BasePermissionsActivity implements INavigationLayout.INavigationLayoutDelegate, NotificationCenter.NotificationCenterDelegate, DialogsActivity.DialogsActivityDelegate, IPipActivity {
+    private static final String EXTRA_MAX_SHARE_PROMPTED = "grambas_max_share_prompted";
     public final static String EXTRA_FORCE_NOT_INTERNAL_APPS = "force_not_internal_apps";
     public final static String EXTRA_FORCE_REQUEST = "force_request";
     public final static Pattern PREFIX_T_ME_PATTERN = Pattern.compile("^(?:http(?:s|)://|)([A-z0-9-]+?)\\.t\\.me");
@@ -1532,6 +1533,11 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
         }
         int flags = intent.getFlags();
         String action = intent.getAction();
+        final boolean shouldOfferMaxShare = MaxSection.isAvailable()
+                && !restore
+                && (Intent.ACTION_SEND.equals(action) || Intent.ACTION_SEND_MULTIPLE.equals(action))
+                && !intent.getBooleanExtra(EXTRA_MAX_SHARE_PROMPTED, false);
+        final Intent maxShareIntent = shouldOfferMaxShare ? new Intent(intent) : null;
         final int[] intentAccount = new int[]{intent.getIntExtra("currentAccount", UserConfig.selectedAccount)};
         switchToAccount(intentAccount[0], true);
         final boolean isVoipIntent = action != null && action.equals("voip");
@@ -1601,7 +1607,7 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
 
         if ((flags & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) {
             if (intent != null && intent.getAction() != null && !restore) {
-                if (Intent.ACTION_SEND.equals(intent.getAction())) {
+                if (Intent.ACTION_SEND.equals(intent.getAction()) && !shouldOfferMaxShare) {
                     if (SharedConfig.directShare && intent != null && intent.getExtras() != null) {
                         dialogId = intent.getExtras().getLong("dialogId", 0);
                         String hash = null;
@@ -1766,7 +1772,7 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
                         importingStickersEmoji = null;
                         importingStickersSoftware = null;
                     }
-                } else if (Intent.ACTION_SEND_MULTIPLE.equals(intent.getAction())) {
+                } else if (Intent.ACTION_SEND_MULTIPLE.equals(intent.getAction()) && !shouldOfferMaxShare) {
                     boolean error = false;
                     try {
                         ArrayList<Parcelable> uris = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
@@ -3357,6 +3363,25 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
         }
         if (!showGroupVoip && (intent == null || !Intent.ACTION_MAIN.equals(intent.getAction())) && GroupCallActivity.groupCallInstance != null) {
             GroupCallActivity.groupCallInstance.dismiss();
+        }
+
+        if (shouldOfferMaxShare && maxShareIntent != null) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Куда отправить?")
+                    .setItems(new CharSequence[]{"Telegram", "MAX"}, (dialog, which) -> {
+                        if (which == 0) {
+                            Intent telegramIntent = new Intent(maxShareIntent);
+                            telegramIntent.putExtra(EXTRA_MAX_SHARE_PROMPTED, true);
+                            handleIntent(telegramIntent, true, false, false);
+                        } else if (which == 1) {
+                            BaseFragment maxRecipient = MaxSection.createShareFragment(maxShareIntent);
+                            if (maxRecipient != null) {
+                                presentFragment(maxRecipient, false, true);
+                            }
+                        }
+                    })
+                    .setNegativeButton("Отмена", null)
+                    .show();
         }
 
         intent.setAction(null);

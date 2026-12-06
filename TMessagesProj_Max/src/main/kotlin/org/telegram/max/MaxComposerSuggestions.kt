@@ -28,7 +28,7 @@ class MaxComposerSuggestions(context: Context, private val onSelected: (Suggesti
         visibility = View.GONE
     }
 
-    fun bind(items: List<Suggestion>) {
+    fun bind(items: List<Suggestion>, onMore: (() -> Unit)? = null) {
         rows.removeAllViews()
         scroll.scrollTo(0, 0)
         items.forEach { item ->
@@ -48,7 +48,15 @@ class MaxComposerSuggestions(context: Context, private val onSelected: (Suggesti
             }
             rows.addView(row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         }
-        visibility = if (items.isEmpty()) View.GONE else View.VISIBLE
+        if (onMore != null) {
+            rows.addView(text("Загрузить ещё участников", 14f, Theme.key_windowBackgroundWhiteBlackText, false).apply {
+                gravity = Gravity.CENTER
+                minimumHeight = AndroidUtilities.dp(48f)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+                setOnClickListener { onMore() }
+            }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        }
+        visibility = if (items.isEmpty() && onMore == null) View.GONE else View.VISIBLE
         requestLayout()
     }
 

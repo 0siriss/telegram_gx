@@ -29,7 +29,6 @@ class MaxBotKeyboard private constructor(
             raw ?: return null
             if (raw.optString("_type") != "INLINE_KEYBOARD") return null
             val callbackId = raw.optString("callbackId", "")
-            if (callbackId.isBlank()) return null
             val keyboard = raw.optJSONObject("keyboard") ?: return null
             val sourceRows = keyboard.optJSONArray("buttons") ?: return null
             if (sourceRows.length() > MAX_ROWS) return null
@@ -40,7 +39,7 @@ class MaxBotKeyboard private constructor(
                 val row = ArrayList<Button>(sourceRow.length())
                 for (buttonIndex in 0 until sourceRow.length()) {
                     val item = sourceRow.optJSONObject(buttonIndex) ?: return null
-                    val type = item.optString("type", "")
+                    val type = item.optString("type", "").uppercase()
                     val text = item.optString("text", "")
                     if (type.isBlank() || text.isBlank() || text.length > MAX_TEXT_LENGTH) return null
                     val url = optionalString(item, "url") ?: if (item.has("url") && !item.isNull("url")) return null else null
@@ -54,6 +53,7 @@ class MaxBotKeyboard private constructor(
                 }
                 rows += row.toList()
             }
+            if (callbackId.isBlank() && rows.none { row -> row.any { it.type == "LINK" || it.type == "CLIPBOARD" } }) return null
             MaxBotKeyboard(callbackId, rows)
         } catch (_: Exception) {
             null

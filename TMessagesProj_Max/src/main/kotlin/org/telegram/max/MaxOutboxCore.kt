@@ -120,7 +120,7 @@ class MaxOutboxCore {
     @Synchronized fun failPreparation(key: MaxOutboxKey, epoch: Long, attempt: Long): Boolean {
         val old = fenced(key, epoch, attempt) ?: return false
         if (old.status != MaxOutboxStatus.PREPARING || old.epoch != (epochs[key.accountId] ?: old.epoch)) return false
-        records[key] = old.copy(status = MaxOutboxStatus.QUEUED)
+        records[key] = old.copy(status = MaxOutboxStatus.RETRYABLE)
         return true
     }
 

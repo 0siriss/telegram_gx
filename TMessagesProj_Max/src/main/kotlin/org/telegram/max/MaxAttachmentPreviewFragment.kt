@@ -2,6 +2,7 @@ package org.telegram.max
 
 import android.content.Context
 import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.text.InputType
 import android.util.TypedValue
@@ -22,9 +23,16 @@ import java.util.concurrent.Executors
 /** Предпросмотр перед передачей выбранных файлов вызывающему экрану. */
 class MaxAttachmentPreviewFragment(
     items: List<Item>,
+    private val initialCaption: String = "",
+    private val allowMediaEdit: Boolean = true,
     private val onSend: (List<Item>, String, (Throwable?) -> Unit) -> Unit,
 ) : BaseFragment() {
-    data class Item(val uri: Uri, val name: String, val mime: String)
+    data class Item(
+        val uri: Uri,
+        val name: String,
+        val mime: String,
+        var edit: MaxAttachmentEdits.Edit = MaxAttachmentEdits.Edit(),
+    )
 
     private val selected = items.toMutableList().also { require(it.isNotEmpty() && it.size <= 10) }
     private val worker = Executors.newSingleThreadExecutor()
@@ -63,6 +71,7 @@ class MaxAttachmentPreviewFragment(
             setHintTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText))
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
             maxLines = 4
+            setText(initialCaption)
             setPadding(dp(16), dp(10), dp(16), dp(10))
         }
         column.addView(caption, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT))
@@ -106,6 +115,29 @@ class MaxAttachmentPreviewFragment(
                 setPadding(dp(12), 0, dp(8), 0)
             }
             row.addView(label, LinearLayout.LayoutParams(0, -2, 1f))
+            val isPhoto = item.mime.startsWith("image/", ignoreCase = true)
+            val isVideo = item.mime.startsWith("video/", ignoreCase = true)
+            var videoDuration: Long? = null
+            if (allowMediaEdit && (isPhoto || isVideo)) {
+                val edit = TextView(context).apply {
+                    text = "Изменить"
+                    gravity = Gravity.CENTER
+                    setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText2))
+                    setPadding(dp(6), 0, dp(6), 0)
+                    setOnClickListener {
+                        if (busy || destroyed || epoch != MaxClient.accountEpoch) return@setOnClickListener
+                        val onSave: (MaxAttachmentEdits.Edit) -> Unit = { result ->
+                            if (!busy && !destroyed && epoch == MaxClient.accountEpoch) {
+                                item.edit = result
+                                renderRows()
+                            }
+                        }
+                        if (isPhoto) MaxAttachmentEdits.showPhotoEditor(context, item.uri, item.edit, onSave)
+                        else MaxAttachmentEdits.showVideoEditor(context, item.edit, videoDuration, onSave)
+                    }
+                }
+                row.addView(edit, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(48)))
+            }
             val remove = TextView(context).apply {
                 text = "✕"
                 gravity = Gravity.CENTER
@@ -121,22 +153,45 @@ class MaxAttachmentPreviewFragment(
             }
             row.addView(remove, LinearLayout.LayoutParams(dp(48), dp(48)))
             rows.addView(row)
-            if (item.mime.startsWith("image/", ignoreCase = true)) {
+            if (isPhoto || isVideo) {
+                val edit = item.edit
                 worker.execute {
+                    var duration: Long? = null
                     val bitmap = try {
-                        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                        context.contentResolver.openInputStream(item.uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-                        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) null else {
-                            var sample = 1
-                            while (bounds.outWidth / sample > 512 || bounds.outHeight / sample > 512) sample *= 2
-                            context.contentResolver.openInputStream(item.uri)?.use {
-                                BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })
+                        if (isVideo) {
+                            val retriever = MediaMetadataRetriever()
+                            try {
+                                retriever.setDataSource(context, item.uri)
+                                duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+                                val timeUs = (edit.videoStartMs ?: 0L) * 1000
+                                if (android.os.Build.VERSION.SDK_INT >= 27) {
+                                    retriever.getScaledFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 256, 256)
+                                } else null
+                            } finally {
+                                retriever.release()
+                            }
+                        } else if (!edit.isDefault) {
+                            MaxAttachmentEdits.openEditedPhoto(context, item.uri, edit).use {
+                                BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = 4 })
+                            }
+                        } else {
+                            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                            context.contentResolver.openInputStream(item.uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+                            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) null else {
+                                var sample = 1
+                                while (bounds.outWidth / sample > 512 || bounds.outHeight / sample > 512) sample *= 2
+                                context.contentResolver.openInputStream(item.uri)?.use {
+                                    BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })
+                                }
                             }
                         }
                     } catch (_: Exception) { null } catch (_: OutOfMemoryError) { null }
                     AndroidUtilities.runOnUIThread {
-                        if (!destroyed && token == generation && epoch == MaxClient.accountEpoch) image.setImageBitmap(bitmap)
-                        else bitmap?.recycle()
+                        if (!destroyed && token == generation && epoch == MaxClient.accountEpoch) {
+                            videoDuration = duration
+                            if (isVideo) image.rotation = edit.rotationDegrees.toFloat()
+                            image.setImageBitmap(bitmap)
+                        } else bitmap?.recycle()
                     }
                 }
             }

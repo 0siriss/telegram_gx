@@ -79,7 +79,7 @@ write("org.telegram.ui.ActionBar","BaseFragment",
     protected ActionBar actionBar;
     protected boolean isPaused = true;
     protected View createView(Context context) { return null; }
-""" + M("org/telegram/ui/ActionBar/BaseFragment.java", ["onFragmentCreate","onFragmentDestroy","onResume","onPause","isPaused","presentFragment","finishFragment","getParentActivity","showDialog","getActionBar","getContext","startActivityForResult","onActivityResultFragment","onRequestPermissionsResultFragment","isLightStatusBar","onBackPressed"]) + "\n}", UI)
+""" + M("org/telegram/ui/ActionBar/BaseFragment.java", ["onFragmentCreate","onFragmentDestroy","onResume","onPause","onBecomeFullyVisible","isPaused","presentFragment","finishFragment","getParentActivity","showDialog","getActionBar","getContext","startActivityForResult","onActivityResultFragment","onRequestPermissionsResultFragment","isLightStatusBar","onBackPressed"]) + "\n}", UI)
 
 # --- vendored RecyclerView: только то, что реально используется, с настоящими дженериками ---
 write("androidx.core.content","FileProvider",
@@ -195,6 +195,7 @@ write("org.telegram.ui.Components", "RLottieImageView", """public class RLottieI
     public void setAnimation(RLottieDrawable drawable) {}
     public void clearAnimationDrawable() {}
     public void playAnimation() {}
+    public void stopAnimation() {}
 }""", UI)
 
 write("org.telegram.ui.Components","AvatarDrawable",
@@ -263,7 +264,38 @@ print("ok")
 
 write("org.telegram.messenger","MediaController",
 """public class MediaController {
+    public interface VideoConvertorListener {
+        boolean checkConversionCanceled();
+        void didWriteData(long availableSize, float progress);
+    }
+    public static class CropState {
+        public float cropPw = 1, cropPh = 1;
+        public int transformRotation, orientation, transformWidth, transformHeight;
+    }
 """ + M("org/telegram/messenger/MediaController.java", ["getInstance"]) + "\n}", UI)
+
+write("org.telegram.messenger","VideoEditedInfo",
+"""public class VideoEditedInfo {
+    public String originalPath;
+    public int originalWidth, originalHeight, rotationValue, resultWidth, resultHeight;
+    public int originalBitrate, bitrate, framerate;
+    public long originalDuration, startTime, endTime;
+    public boolean muted;
+    public float volume;
+    public MediaController.CropState cropState;
+}""")
+write("org.telegram.messenger.video","MediaCodecVideoConvertor",
+"""public class MediaCodecVideoConvertor {
+    public static class ConvertVideoParams {
+        public static ConvertVideoParams of(String videoPath, java.io.File cacheFile, long videoOffset,
+            int rotationValue, boolean isSecret, int originalWidth, int originalHeight,
+            int resultWidth, int resultHeight, int framerate, int bitrate, int originalBitrate,
+            long startTime, long endTime, long avatarStartTime, boolean needCompress, long duration,
+            org.telegram.messenger.MediaController.VideoConvertorListener callback,
+            org.telegram.messenger.VideoEditedInfo info) { return null; }
+    }
+    public boolean convertVideo(ConvertVideoParams params) { return false; }
+}""")
 
 
 # Сверено с DialogsActivity.java: MAIN_TABS_HEIGHT 56 + MAIN_TABS_MARGIN 8 * 2.

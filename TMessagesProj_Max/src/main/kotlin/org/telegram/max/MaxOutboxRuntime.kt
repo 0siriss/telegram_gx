@@ -11,6 +11,7 @@ interface MaxOutboxTransport {
         val rejectedBeforeDelivery: Boolean = false,
     )
     fun send(record: MaxOutboxRecord, finalAdmission: () -> Boolean): Result
+    fun prepare(record: MaxOutboxRecord): (MaxOutboxRecord, () -> Boolean) -> Result = ::send
 }
 
 /**
@@ -99,34 +100,51 @@ class MaxOutboxRuntime(
 
     /** Returns false when absent, not queued, closed, or denied before the transport RPC. */
     fun dispatch(key: MaxOutboxKey): Boolean {
-        val flight: MaxOutboxRecord
+        val preparing: MaxOutboxRecord
         synchronized(this) {
             ensureReady()
             require(key.accountId == accountId) { "Outbox account mismatch" }
             if (!dispatching.add(key)) return false
             try {
-                val preparing = mutateJournal { journal.prepare(key) } ?: run { dispatching.remove(key); return false }
-                flight = mutateJournal { journal.start(key, preparing.epoch, preparing.attempt) } ?: run { dispatching.remove(key); return false }
+                preparing = mutateJournal { journal.prepare(key) } ?: run { dispatching.remove(key); return false }
             } catch (failure: Throwable) {
                 dispatching.remove(key)
                 throw failure
             }
         }
 
-        val admitted = AtomicBoolean(false)
-        val permitSealed = AtomicBoolean(false)
-        val permit: () -> Boolean = {
-            synchronized(admissionLock) {
-                if (closed || storageBlocked || mutationsInProgress != 0 || permitSealed.get() || admitted.get()) false
-                else {
-                    val allowed = try { runtimeAdmission() } catch (_: Throwable) { false }
-                    if (allowed) admitted.set(true)
-                    allowed
+        try {
+            val preparedSend = try {
+                transport.prepare(preparing)
+            } catch (failure: Throwable) {
+                finishPreparationFailure(preparing)
+                throw failure
+            }
+
+            val flight: MaxOutboxRecord
+            synchronized(this) {
+                ensureReady()
+                if (!preparationAdmissionAllowed()) {
+                    finishPreparationFailure(preparing)
+                    return false
+                }
+                flight = mutateJournal { journal.start(key, preparing.epoch, preparing.attempt) }
+                    ?: return false
+            }
+
+            val admitted = AtomicBoolean(false)
+            val permitSealed = AtomicBoolean(false)
+            val permit: () -> Boolean = {
+                synchronized(admissionLock) {
+                    if (closed || storageBlocked || mutationsInProgress != 0 || permitSealed.get() || admitted.get()) false
+                    else {
+                        val allowed = try { runtimeAdmission() } catch (_: Throwable) { false }
+                        if (allowed) admitted.set(true)
+                        allowed
+                    }
                 }
             }
-        }
-        try {
-            val result = try { transport.send(flight, permit) } catch (failure: Throwable) {
+            val result = try { preparedSend(flight, permit) } catch (failure: Throwable) {
                 synchronized(admissionLock) { permitSealed.set(true) }
                 finishFailure(flight, knownPreSend = !admitted.get())
                 throw failure
@@ -198,6 +216,15 @@ class MaxOutboxRuntime(
 
     private fun finishFailure(record: MaxOutboxRecord, knownPreSend: Boolean) {
         mutateJournal { journal.fail(record.key, record.epoch, record.attempt, knownPreSend) }
+    }
+
+    private fun finishPreparationFailure(record: MaxOutboxRecord) {
+        mutateJournal { journal.failPreparation(record.key, record.epoch, record.attempt) }
+    }
+
+    private fun preparationAdmissionAllowed(): Boolean = synchronized(admissionLock) {
+        if (closed || storageBlocked || mutationsInProgress != 0) return@synchronized false
+        try { runtimeAdmission() } catch (_: Throwable) { false }
     }
 
     private fun <T> guarded(block: () -> T): T {

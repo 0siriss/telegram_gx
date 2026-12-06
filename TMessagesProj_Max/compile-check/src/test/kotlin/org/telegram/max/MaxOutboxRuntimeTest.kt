@@ -96,6 +96,42 @@ class MaxOutboxRuntimeTest {
         assertEquals(2, harness.runtime.snapshot().size)
     }
 
+    @Test fun photoAlbumIntentSurvivesRestartAsOneQueuedSend() {
+        val store = MemoryStore()
+        val namespace = UUID.randomUUID().toString()
+        val photos = listOf("a.media", "b.media", "c.media").map { MaxOutboxAttachment("PHOTO", it) }
+        val key = MaxOutboxKey(7, 2, 42)
+        val firstJournal = MaxOutboxJournal(MaxOutboxCore(), store)
+        val first = MaxOutboxRuntime(namespace, 7, 0, firstJournal,
+            object : MaxOutboxTransport {
+                override fun send(record: MaxOutboxRecord, finalAdmission: () -> Boolean) = MaxOutboxTransport.Result(false)
+            }, { true })
+        first.restoreOnce()
+        first.enqueue(key, MaxOutboxIntent("album caption", replyId = 9, attachments = photos))
+        first.close()
+
+        var sends = 0
+        val restoredJournal = MaxOutboxJournal(MaxOutboxCore(), store)
+        val restored = MaxOutboxRuntime(namespace, 7, 0, restoredJournal,
+            object : MaxOutboxTransport {
+                override fun send(record: MaxOutboxRecord, finalAdmission: () -> Boolean): MaxOutboxTransport.Result {
+                    assertEquals(key, record.key)
+                    assertEquals("album caption", record.intent.text)
+                    assertEquals(9L, record.intent.replyId)
+                    assertEquals(photos, record.intent.attachments)
+                    assertTrue(finalAdmission())
+                    sends++
+                    return MaxOutboxTransport.Result(true, serverId = 500)
+                }
+            }, { true })
+        val rows = restored.restoreOnce()
+        assertEquals(1, rows.size)
+        assertEquals(photos, rows.single().intent.attachments)
+        assertTrue(restored.dispatch(key))
+        assertEquals(1, sends)
+        assertEquals(MaxOutboxStatus.ACKNOWLEDGED, restored.snapshot().single().status)
+    }
+
     @Test fun explicitServerRejectionCanBeRetriedButMalformedRejectionPoisonsRuntime() {
         val rejected = Harness(send = { _, admit ->
             assertTrue(admit())
@@ -115,6 +151,122 @@ class MaxOutboxRuntimeTest {
         assertTrue(runCatching { malformed.runtime.dispatch(malformedRow.key) }.isFailure)
         assertEquals(MaxOutboxStatus.IN_FLIGHT, malformed.store.rows.single().status)
         assertTrue(runCatching { malformed.runtime.enqueue(MaxOutboxKey(7, 2, 11), MaxOutboxIntent("x")) }.isFailure)
+    }
+
+    @Test fun preparationFailureIsRetryableAndDoesNotInvokeSendCallback() {
+        var sends = 0
+        val store = MemoryStore()
+        val transport = object : MaxOutboxTransport {
+            override fun prepare(record: MaxOutboxRecord): (MaxOutboxRecord, () -> Boolean) -> MaxOutboxTransport.Result {
+                assertEquals(MaxOutboxStatus.PREPARING, store.rows.single().status)
+                throw IllegalStateException("upload preparation failed")
+            }
+            override fun send(record: MaxOutboxRecord, finalAdmission: () -> Boolean): MaxOutboxTransport.Result {
+                sends++
+                return MaxOutboxTransport.Result(false)
+            }
+        }
+        val runtime = MaxOutboxRuntime(UUID.randomUUID().toString(), 7, 0,
+            MaxOutboxJournal(MaxOutboxCore(), store), transport, runtimeAdmission = { true })
+        runtime.restoreOnce()
+        val row = runtime.enqueue(MaxOutboxKey(7, 2, 10), MaxOutboxIntent("hello"))
+        assertTrue(runCatching { runtime.dispatch(row.key) }.isFailure)
+        assertEquals(0, sends)
+        assertEquals(MaxOutboxStatus.RETRYABLE, runtime.snapshot().single().status)
+        assertFalse(runtime.dispatch(row.key))
+    }
+
+    @Test fun preparingRecordRecoversQueuedWithoutCallingFinalSend() {
+        val store = MemoryStore()
+        val prepareEntered = CountDownLatch(1)
+        val finishPreparation = CountDownLatch(1)
+        var sends = 0
+        val transport = object : MaxOutboxTransport {
+            override fun prepare(record: MaxOutboxRecord): (MaxOutboxRecord, () -> Boolean) -> MaxOutboxTransport.Result {
+                prepareEntered.countDown()
+                check(finishPreparation.await(5, TimeUnit.SECONDS))
+                return { _, _ ->
+                    sends++
+                    MaxOutboxTransport.Result(false)
+                }
+            }
+            override fun send(record: MaxOutboxRecord, finalAdmission: () -> Boolean) = MaxOutboxTransport.Result(false)
+        }
+        val runtime = MaxOutboxRuntime(UUID.randomUUID().toString(), 7, 0,
+            MaxOutboxJournal(MaxOutboxCore(), store), transport, runtimeAdmission = { true })
+        runtime.restoreOnce()
+        val row = runtime.enqueue(MaxOutboxKey(7, 2, 10), MaxOutboxIntent("hello"))
+        val dispatch = Thread { runCatching { runtime.dispatch(row.key) } }.apply { start() }
+        assertTrue(prepareEntered.await(5, TimeUnit.SECONDS))
+        assertEquals(MaxOutboxStatus.PREPARING, store.rows.single().status)
+
+        val reopened = MaxOutboxRuntime(UUID.randomUUID().toString(), 7, 1,
+            MaxOutboxJournal(MaxOutboxCore(), store),
+            object : MaxOutboxTransport {
+                override fun send(record: MaxOutboxRecord, finalAdmission: () -> Boolean) = MaxOutboxTransport.Result(false)
+            },
+            runtimeAdmission = { true })
+        assertEquals(MaxOutboxStatus.QUEUED, reopened.restoreOnce().single().status)
+        runtime.close()
+        finishPreparation.countDown()
+        dispatch.join(5000)
+        assertFalse(dispatch.isAlive)
+        assertEquals(0, sends)
+        assertEquals(MaxOutboxStatus.QUEUED, store.rows.single().status)
+    }
+
+    @Test fun ownerOrStorageFailureDuringPreparationBlocksFinalCallback() {
+        val ownerStore = MemoryStore()
+        val ownerEntered = CountDownLatch(1)
+        val ownerRelease = CountDownLatch(1)
+        var owner = true
+        var ownerSends = 0
+        val ownerTransport = object : MaxOutboxTransport {
+            override fun prepare(record: MaxOutboxRecord): (MaxOutboxRecord, () -> Boolean) -> MaxOutboxTransport.Result {
+                ownerEntered.countDown()
+                check(ownerRelease.await(5, TimeUnit.SECONDS))
+                return { _, _ -> ownerSends++; MaxOutboxTransport.Result(false) }
+            }
+            override fun send(record: MaxOutboxRecord, finalAdmission: () -> Boolean) = MaxOutboxTransport.Result(false)
+        }
+        val ownerRuntime = MaxOutboxRuntime(UUID.randomUUID().toString(), 7, 0,
+            MaxOutboxJournal(MaxOutboxCore(), ownerStore), ownerTransport, runtimeAdmission = { owner })
+        ownerRuntime.restoreOnce()
+        val ownerRow = ownerRuntime.enqueue(MaxOutboxKey(7, 2, 10), MaxOutboxIntent("hello"))
+        val ownerDispatch = Thread { runCatching { ownerRuntime.dispatch(ownerRow.key) } }.apply { start() }
+        assertTrue(ownerEntered.await(5, TimeUnit.SECONDS))
+        owner = false
+        ownerRelease.countDown()
+        ownerDispatch.join(5000)
+        assertFalse(ownerDispatch.isAlive)
+        assertEquals(0, ownerSends)
+        assertEquals(MaxOutboxStatus.RETRYABLE, ownerRuntime.snapshot().single().status)
+
+        val failedStore = MemoryStore()
+        val storageEntered = CountDownLatch(1)
+        val storageRelease = CountDownLatch(1)
+        var storageSends = 0
+        val storageTransport = object : MaxOutboxTransport {
+            override fun prepare(record: MaxOutboxRecord): (MaxOutboxRecord, () -> Boolean) -> MaxOutboxTransport.Result {
+                storageEntered.countDown()
+                check(storageRelease.await(5, TimeUnit.SECONDS))
+                return { _, _ -> storageSends++; MaxOutboxTransport.Result(false) }
+            }
+            override fun send(record: MaxOutboxRecord, finalAdmission: () -> Boolean) = MaxOutboxTransport.Result(false)
+        }
+        val storageRuntime = MaxOutboxRuntime(UUID.randomUUID().toString(), 7, 0,
+            MaxOutboxJournal(MaxOutboxCore(), failedStore), storageTransport, runtimeAdmission = { true })
+        storageRuntime.restoreOnce()
+        val storageRow = storageRuntime.enqueue(MaxOutboxKey(7, 2, 10), MaxOutboxIntent("hello"))
+        val storageDispatch = Thread { runCatching { storageRuntime.dispatch(storageRow.key) } }.apply { start() }
+        assertTrue(storageEntered.await(5, TimeUnit.SECONDS))
+        failedStore.failSave = true
+        assertTrue(runCatching { storageRuntime.enqueue(MaxOutboxKey(7, 2, 11), MaxOutboxIntent("other")) }.isFailure)
+        storageRelease.countDown()
+        storageDispatch.join(5000)
+        assertFalse(storageDispatch.isAlive)
+        assertEquals(0, storageSends)
+        assertEquals(MaxOutboxStatus.PREPARING, failedStore.rows.single().status)
     }
 
     @Test fun consumedPermitWithTransportAdmissionFlagFalseRemainsUnknown() {

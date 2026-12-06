@@ -33,6 +33,13 @@ class MaxBotKeyboardTest {
         assertNull(parseButtons("""[[{"type":"CALLBACK","text":"x","url":42}]]"""))
     }
 
+    @Test fun clipboardOnlyKeyboardNeedsNoCallbackId() {
+        val raw = JSONObject("""{"_type":"INLINE_KEYBOARD","keyboard":{"buttons":[[{"type":"CLIPBOARD","text":"Copy","payload":"value"}]]}}""")
+        val keyboard = MaxBotKeyboard.parse(raw)!!
+        assertEquals("", keyboard.callbackId)
+        assertEquals("value", keyboard.rows.single().single().payload)
+    }
+
     @Test fun enforcesRowButtonAndLabelLimits() {
         val nine = (1..9).joinToString(",") { "{\"type\":\"CALLBACK\",\"text\":\"x\"}" }
         assertNull(parseButtons("[[$nine]]"))

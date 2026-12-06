@@ -29,6 +29,14 @@ class MaxAnimatedSticker(context: Context) : FrameLayout(context) {
     private var bindAccountEpoch = MaxClient.accountEpoch
     private var drawable: RLottieDrawable? = null
     private var attached = false
+    private var playbackVisible = true
+
+    fun setPlaybackVisible(visible: Boolean) {
+        if (playbackVisible == visible) return
+        playbackVisible = visible
+        if (drawable == null) return
+        if (visible) animation.playAnimation() else animation.stopAnimation()
+    }
 
     init {
         addView(fallback, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
@@ -65,7 +73,7 @@ class MaxAnimatedSticker(context: Context) : FrameLayout(context) {
                     drawable = d
                     animation.setAnimation(d)
                     animation.visibility = View.VISIBLE
-                    animation.playAnimation()
+                    if (playbackVisible) animation.playAnimation()
                 } catch (_: Throwable) {
                     releaseAnimation()
                     animation.visibility = View.GONE
