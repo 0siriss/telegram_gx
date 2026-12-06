@@ -61,6 +61,7 @@ public class ApplicationLoaderImpl extends ApplicationLoader {
     public void onResume() {
         keepAliveHandler.removeCallbacks(startKeepAliveService);
         ConnectionKeepAliveService.stop(ApplicationLoader.applicationContext);
+        MaxSection.startCallListener();
     }
 
     @Override

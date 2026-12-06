@@ -466,6 +466,8 @@ extern "C" {
 bool webrtcLoaded = false;
 
 void initWebRTC(JNIEnv *env) {
+    static std::mutex initMutex;
+    std::lock_guard<std::mutex> lock(initMutex);
     if (webrtcLoaded) {
         return;
     }

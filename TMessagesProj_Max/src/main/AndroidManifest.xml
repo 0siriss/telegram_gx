@@ -1,2 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" />
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <service
+            android:name="org.telegram.max.MaxCallForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="microphone|mediaProjection" />
+        <receiver
+            android:name="org.telegram.max.MaxCallNotifications$DeclineReceiver"
+            android:exported="false" />
+    </application>
+</manifest>

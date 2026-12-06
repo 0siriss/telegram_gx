@@ -7,6 +7,10 @@ import org.telegram.ui.ActionBar.BaseFragment
 /** Реализация точки входа: подставляется из модуля приложения при старте. */
 class MaxSectionProviderImpl : MaxSection.Provider {
 
+    init {
+        MaxCalls.initialize()
+    }
+
     override fun isAvailable(): Boolean = MaxNative.available
 
     override fun createFragment(): BaseFragment =
@@ -35,6 +39,17 @@ class MaxSectionProviderImpl : MaxSection.Provider {
             }
         })
         return picker
+    }
+
+    override fun createCallFragment(intent: Intent): BaseFragment? {
+        val id = intent.getStringExtra(MaxSection.EXTRA_CALL_ID) ?: return null
+        val snapshot = MaxCalls.current.value ?: return null
+        if (snapshot.id != id || snapshot.phase in setOf(MaxCalls.Phase.ENDED, MaxCalls.Phase.FAILED)) return null
+        return MaxCallFragment(id, autoAccept = intent.action == MaxCallNotifications.ACTION_ACCEPT)
+    }
+
+    override fun startCallListener() {
+        if (isAvailable() && MaxClient.isLoggedIn) MaxClient.start { }
     }
 
     override fun getUnreadCount(): Int = if (MaxClient.isLoggedIn) MaxClient.chats.sumOf { it.unread } else 0

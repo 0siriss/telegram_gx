@@ -9,6 +9,7 @@ package org.telegram.messenger;
 import android.content.Intent;
 
 import org.telegram.ui.ActionBar.BaseFragment;
+import org.telegram.ui.LaunchActivity;
 
 import java.util.ArrayList;
 
@@ -22,6 +23,7 @@ public class MaxSection {
 
     /** Extra в интенте уведомления: id чата MAX, который открыть. */
     public static final String EXTRA_CHAT_ID = "grambas_max_chat_id";
+    public static final String EXTRA_CALL_ID = "grambas_max_call_id";
 
     private static final String PREF_TAB = "grambas_max_tab";
 
@@ -40,6 +42,10 @@ public class MaxSection {
 
         /** Выбор получателя MAX для системного ACTION_SEND. */
         BaseFragment createShareFragment(Intent intent);
+
+        BaseFragment createCallFragment(Intent intent);
+
+        void startCallListener();
 
         /** Непрочитанные для счётчика. Ноль, если вход не выполнен. */
         int getUnreadCount();
@@ -79,6 +85,23 @@ public class MaxSection {
 
     public static BaseFragment createShareFragment(Intent intent) {
         return provider == null || intent == null ? null : provider.createShareFragment(new Intent(intent));
+    }
+
+    public static BaseFragment createCallFragment(Intent intent) {
+        return provider == null || intent == null ? null : provider.createCallFragment(new Intent(intent));
+    }
+
+    public static void startCallListener() {
+        if (provider != null) {
+            provider.startCallListener();
+        }
+    }
+
+    public static void showCallFragment(BaseFragment fragment) {
+        LaunchActivity activity = LaunchActivity.instance;
+        if (activity != null && !ApplicationLoader.mainInterfacePaused && !activity.isFinishing()) {
+            activity.presentFragment(fragment, false, true);
+        }
     }
 
     public static int getUnreadCount() {

@@ -41,6 +41,9 @@
 #include "sdk/android/src/jni/pc/video.h"
 #include "system_wrappers/include/field_trial.h"
 
+// GramBas links the Java peer connection factory into Telegram's VoIP library.
+extern "C" void initWebRTC(JNIEnv* env);
+
 namespace webrtc {
 namespace jni {
 
@@ -145,8 +148,6 @@ PeerConnectionFactoryInterface* PeerConnectionFactoryFromJava(jlong j_p) {
 // instead of "video.cc", which doesn't bring in the video-specific
 // dependencies.
 
-// Set in PeerConnectionFactory_initializeAndroidGlobals().
-static bool factory_static_initialized = false;
 
 jobject NativeToJavaPeerConnectionFactory(
     JNIEnv* jni,
@@ -162,10 +163,7 @@ jobject NativeToJavaPeerConnectionFactory(
 }
 
 static void JNI_PeerConnectionFactory_InitializeAndroidGlobals(JNIEnv* jni) {
-  if (!factory_static_initialized) {
-    JVM::Initialize(GetJVM());
-    factory_static_initialized = true;
-  }
+  initWebRTC(jni);
 }
 
 static void JNI_PeerConnectionFactory_InitializeFieldTrials(

@@ -217,6 +217,7 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
         fun onReadMarkChanged(chatId: Long) {}
         fun onReactionsChanged(chatId: Long, messageId: Long, reactions: MaxReactions?) {}
         fun onStoriesChanged() {}
+        fun onIncomingCall(call: MaxCallApi.IncomingCall) {}
         fun onPollChanged(chatId: Long, messageId: Long) {}
         /** Comment-thread updates are separate from the channel's ordinary message stream. */
         fun onCommentReceived(chatId: Long, postId: Long, message: MaxMessage) {}
@@ -3120,6 +3121,117 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
         }
     }
 
+    fun startPersonalCall(peerId: Long, isVideo: Boolean, onResult: (MaxCallApi.Endpoint?, Throwable?) -> Unit) {
+        val epoch = accountEpoch
+        val conversationId = MaxCallApi.newConversationId()
+        val params = MaxCallApi.internalParams(MaxStore.deviceId)
+        io { callResult(onResult) {
+                require(peerId > 0L) { "Invalid call recipient" }
+                val answer = JSONObject(requestOnce(
+                    MaxCallApi.VIDEO_CHAT_START_ACTIVE,
+                    MaxCallApi.startPersonal(conversationId, peerId, params, isVideo),
+                    epoch,
+                ))
+                check(accountEpoch == epoch && !authRetirementPending) { "MAX account changed" }
+                MaxCallApi.parseEndpoint(answer, conversationId, peerId, isVideo)
+            } }
+    }
+
+    fun createCallConference(onResult: (MaxCallApi.Conference?, Throwable?) -> Unit) {
+        val epoch = accountEpoch
+        val conversationId = MaxCallApi.newConversationId()
+        io { callResult(onResult) {
+                val answer = JSONObject(requestOnce(
+                    MaxCallApi.VIDEO_CHAT_START, MaxCallApi.startConference(conversationId), epoch,
+                ))
+                check(accountEpoch == epoch && !authRetirementPending) { "MAX account changed" }
+                MaxCallApi.parseConference(answer, conversationId)
+            } }
+    }
+
+    fun createCallJoinLink(conversationId: String, onResult: (String?, Throwable?) -> Unit) {
+        val epoch = accountEpoch
+        io { callResult(onResult) {
+                require(conversationId.isNotBlank())
+                val answer = JSONObject(requestOnce(
+                    MaxCallApi.VIDEO_CHAT_CREATE_JOIN_LINK,
+                    MaxCallApi.createJoinLink(conversationId),
+                    epoch,
+                ))
+                check(accountEpoch == epoch && !authRetirementPending) { "MAX account changed" }
+                MaxCallApi.parseJoinLink(answer)
+                    ?: error("Call response has no join link")
+            } }
+    }
+
+    fun resolveCallJoinLink(link: String, onResult: (MaxCallApi.LinkPreview?, Throwable?) -> Unit) {
+        val epoch = accountEpoch
+        io { callResult(onResult) {
+                val answer = JSONObject(requestOnce(MaxCallApi.LINK_INFO, MaxCallApi.linkInfo(link), epoch))
+                check(accountEpoch == epoch && !authRetirementPending) { "MAX account changed" }
+                MaxCallApi.parseLinkPreview(answer)
+                    ?: error("Link is not a call")
+            } }
+    }
+
+    fun joinCallByLink(link: String, isVideo: Boolean, onResult: (MaxCallApi.Endpoint?, Throwable?) -> Unit) {
+        val epoch = accountEpoch
+        val params = MaxCallApi.internalParams(MaxStore.deviceId)
+        io { callResult(onResult) {
+                val token = MaxCallApi.normalizeJoinToken(link) ?: error("Invalid call link")
+                val answer = JSONObject(requestOnce(
+                    MaxCallApi.VIDEO_CHAT_JOIN_BY_LINK,
+                    MaxCallApi.joinByLink(token, params, isVideo),
+                    epoch,
+                ))
+                check(accountEpoch == epoch && !authRetirementPending) { "MAX account changed" }
+                MaxCallApi.parseEndpoint(answer, "", 0L, isVideo)
+            } }
+    }
+
+    fun loadCallHistory(onResult: (List<MaxCallApi.HistoryItem>?, Throwable?) -> Unit) {
+        val epoch = accountEpoch
+        io { callResult(onResult) {
+                val answer = JSONObject(requestOnce(
+                    MaxCallApi.VIDEO_CHAT_HISTORY, MaxCallApi.historyRequest(), epoch,
+                ))
+                check(accountEpoch == epoch && !authRetirementPending) { "MAX account changed" }
+                MaxCallApi.parseHistory(answer)
+            } }
+    }
+
+    fun deleteCallHistory(historyIds: List<Long>, onResult: (Throwable?) -> Unit) {
+        if (historyIds.isEmpty()) {
+            io { onResult(null) }
+            return
+        }
+        val epoch = accountEpoch
+        io {
+            val error = try {
+                val answer = JSONObject(requestOnce(
+                    MaxCallApi.VIDEO_CHAT_DELETE_HISTORY,
+                    MaxCallApi.deleteHistory(historyIds),
+                    epoch,
+                ))
+                check(accountEpoch == epoch && !authRetirementPending) { "MAX account changed" }
+                check(answer.optBoolean("success", true)) { "Call history deletion failed" }
+                null
+            } catch (failure: Throwable) {
+                failure
+            }
+            onResult(error)
+        }
+    }
+
+    private inline fun <T> callResult(onResult: (T?, Throwable?) -> Unit, request: () -> T) {
+        val result = try {
+            request() to null
+        } catch (error: Throwable) {
+            null to error
+        }
+        onResult(result.first, result.second)
+    }
+
     fun editScheduledMessage(chatId: Long, messageId: Long, text: String, timeToFire: Long, onResult: (Throwable?) -> Unit) {
         val epoch = accountEpoch
         io {
@@ -3713,6 +3825,12 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
             val body = JSONObject(json)
             val chatId = body.optLong("chatId", 0L)
             when (opcode) {
+                MaxCallApi.NOTIF_CALL_START -> {
+                    if (!isCurrentLogin(live, generation, epoch)) return
+                    MaxCallApi.parseIncomingCall(body)?.let { incoming ->
+                        forEachListener { it.onIncomingCall(incoming) }
+                    }
+                }
                 159 -> applyProfile(body)
                 91 -> {
                     // Counts identify posts but do not identify their chats individually.

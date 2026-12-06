@@ -40,7 +40,7 @@ au = keep(methods("org/telegram/messenger/AndroidUtilities.java", ["dp","bold","
 write("org.telegram.messenger","AndroidUtilities","public class AndroidUtilities {\n    public static int statusBarHeight;\n    public static int navigationBarHeight;\n    public static float density;\n    public static Point displaySize = new Point();\n"+"\n".join(au)+"\n}", ANDROID)
 fl = keep(methods("org/telegram/messenger/FileLog.java", ["d","e"]))
 write("org.telegram.messenger","FileLog","public class FileLog {\n"+"\n".join(fl)+"\n}", ANDROID)
-write("org.telegram.messenger","ApplicationLoader","public class ApplicationLoader {\n    public static volatile Context applicationContext;\n}", ANDROID)
+write("org.telegram.messenger","ApplicationLoader","public class ApplicationLoader {\n    public static volatile Context applicationContext;\n    public static volatile boolean mainInterfacePaused;\n}", ANDROID)
 lc = keep(methods("org/telegram/messenger/LocaleController.java", ["getInstance","formatDateChat","stringForMessageListDate","getFormatterDay","formatterDay"]))
 write("org.telegram.messenger","LocaleController","public class LocaleController {\n"+"\n".join(lc)+"\n}", ANDROID+["org.telegram.messenger.time.FastDateFormat"])
 fd = keep(methods("org/telegram/messenger/time/FastDateFormat.java", ["format"]))

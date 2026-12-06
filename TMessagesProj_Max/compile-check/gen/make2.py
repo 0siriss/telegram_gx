@@ -7,6 +7,20 @@ def M(path, names): return "\n".join(keep(methods(path, names)))
 
 UI = ANDROID + ["androidx.recyclerview.widget.RecyclerView"]
 
+write("org.telegram.ui", "LaunchActivity",
+      """public class LaunchActivity extends android.app.Activity {
+    public static LaunchActivity instance;
+    public boolean presentFragment(org.telegram.ui.ActionBar.BaseFragment fragment, boolean removeLast, boolean forceWithoutAnimation) {
+        return false;
+    }
+}""")
+write("org.telegram.messenger.voip", "VoIPService",
+      "public class VoIPService { public static VoIPService getSharedInstance() { return null; } }")
+write("org.telegram.messenger", "NativeLoader", """public class NativeLoader {
+    public static void initNativeLibs(android.content.Context context) { }
+    public static boolean loaded() { return true; }
+}""")
+
 write("org.telegram.ui.ActionBar","ActionBar",
 """public class ActionBar extends FrameLayout {
     public ActionBar(Context context) { super(context); }

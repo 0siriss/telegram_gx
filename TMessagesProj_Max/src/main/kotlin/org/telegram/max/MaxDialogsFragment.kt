@@ -90,6 +90,8 @@ class MaxDialogsFragment(
                     MENU_LOGOUT -> confirmLogout()
                     MENU_SEARCH -> toggleSearch()
                     MENU_ADD_STORY -> addStory()
+                    MENU_MAX_CALLS -> presentFragment(MaxCallHistoryFragment())
+                    MENU_MAX_CONFERENCE -> withCallMicrophone { showConference() }
                 }
             }
         })
@@ -98,6 +100,10 @@ class MaxDialogsFragment(
         searchItem = menu.addItem(MENU_SEARCH, org.telegram.messenger.R.drawable.outline_header_search)
         val more = menu.addItem(MENU_MORE, org.telegram.messenger.R.drawable.ic_ab_other)
         if (pick == null) more.addSubItem(MENU_ADD_STORY, org.telegram.messenger.R.drawable.msg_camera, "Добавить историю")
+        if (pick == null) {
+            more.addSubItem(MENU_MAX_CALLS, org.telegram.messenger.R.drawable.msg_calls, "Звонки MAX")
+            more.addSubItem(MENU_MAX_CONFERENCE, org.telegram.messenger.R.drawable.msg_videocall, "Создать конференцию MAX")
+        }
         more.addSubItem(MENU_ACCOUNT, org.telegram.messenger.R.drawable.msg_openprofile, "Мой аккаунт MAX")
         more.addSubItem(MENU_NEW_CONTACT, org.telegram.messenger.R.drawable.msg_contact_add, "Новый контакт")
         more.addSubItem(MENU_JOIN_LINK, org.telegram.messenger.R.drawable.msg_link, "Вступить по ссылке")
@@ -768,6 +774,24 @@ class MaxDialogsFragment(
 
     private fun openLink(link: String) {
         if (link.isEmpty()) return
+        if (link.contains("joincall/", ignoreCase = true) && MaxCallApi.normalizeJoinToken(link) != null) {
+            val epoch = MaxClient.accountEpoch
+            MaxClient.resolveCallJoinLink(link) { preview, _ -> AndroidUtilities.runOnUIThread {
+                val context = parentActivity ?: return@runOnUIThread
+                if (epoch != MaxClient.accountEpoch || !MaxClient.isLoggedIn) return@runOnUIThread
+                if (preview == null) {
+                    toast("Конференция недоступна")
+                    return@runOnUIThread
+                }
+                val title = preview.callName ?: "Конференция MAX"
+                showDialog(AlertDialog.Builder(context).setTitle(title)
+                    .setMessage("Участников: ${preview.participantsCount}")
+                    .setPositiveButton("Войти") { _, _ ->
+                        withCallMicrophone { showConference(link, title) }
+                    }.setNegativeButton("Отмена", null).create())
+            } }
+            return
+        }
         MaxClient.resolveLink(link) { chat, user, e ->
             AndroidUtilities.runOnUIThread {
                 val context = parentActivity ?: return@runOnUIThread
@@ -794,6 +818,33 @@ class MaxDialogsFragment(
                 }
             }
         }
+    }
+
+    private var pendingCallPermission: (() -> Unit)? = null
+
+    private fun withCallMicrophone(action: () -> Unit) {
+        val activity = parentActivity ?: return
+        val microphone = android.Manifest.permission.RECORD_AUDIO
+        if (activity.checkSelfPermission(microphone) == android.content.pm.PackageManager.PERMISSION_GRANTED) action()
+        else {
+            val epoch = MaxClient.accountEpoch
+            pendingCallPermission = { if (epoch == MaxClient.accountEpoch && MaxClient.isLoggedIn) action() }
+            activity.requestPermissions(arrayOf(microphone), REQ_MAX_CALL)
+        }
+    }
+
+    override fun onRequestPermissionsResultFragment(requestCode: Int, permissions: Array<String>?, grantResults: IntArray?) {
+        super.onRequestPermissionsResultFragment(requestCode, permissions, grantResults)
+        if (requestCode != REQ_MAX_CALL) return
+        val action = pendingCallPermission
+        pendingCallPermission = null
+        if (grantResults?.firstOrNull() == android.content.pm.PackageManager.PERMISSION_GRANTED) action?.invoke()
+        else toast("Для звонка нужен доступ к микрофону")
+    }
+
+    private fun showConference(link: String? = null, title: String = "Конференция MAX") {
+        val id = if (link == null) MaxCalls.startConference(title) else MaxCalls.joinConference(link, title)
+        if (id == null) toast("Конференция сейчас недоступна") else presentFragment(MaxCallFragment(id))
     }
 
     /** Долгое нажатие на контакт: переименовать, удалить, заблокировать (опкод 34). */
@@ -1068,5 +1119,8 @@ class MaxDialogsFragment(
         private const val MENU_ACCOUNT = 8
         private const val MENU_NEW_CONTACT = 9
         private const val MENU_JOIN_LINK = 10
+        private const val MENU_MAX_CALLS = 11
+        private const val MENU_MAX_CONFERENCE = 12
+        private const val REQ_MAX_CALL = 7193
     }
 }

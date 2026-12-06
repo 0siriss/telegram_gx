@@ -3341,6 +3341,14 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
             }
         }
         // GramBas: уведомление MAX открывает сразу переписку, поверх уже собранного главного экрана.
+        final BaseFragment maxCall = intent.hasExtra(MaxSection.EXTRA_CALL_ID) ? MaxSection.createCallFragment(intent) : null;
+        if (intent.hasExtra(MaxSection.EXTRA_CALL_ID)) {
+            intent.removeExtra(MaxSection.EXTRA_CALL_ID);
+        }
+        if (maxCall != null) {
+            AndroidUtilities.runOnUIThread(() -> presentFragment(maxCall, false, true));
+            pushOpened = true;
+        }
         final long maxChatId = MaxSection.chatIdFromIntent(intent);
         if (maxChatId != 0) {
             intent.removeExtra(MaxSection.EXTRA_CHAT_ID);

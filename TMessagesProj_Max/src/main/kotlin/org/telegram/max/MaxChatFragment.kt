@@ -324,6 +324,8 @@ class MaxChatFragment(
                     MENU_CLEAR -> confirmClearHistory()
                     MENU_DELETE_CHAT -> confirmDeleteChat()
                     MENU_SCHEDULED -> presentFragment(MaxScheduledFragment(chatId))
+                    MENU_MAX_CALL -> startMaxCall(false)
+                    MENU_MAX_VIDEO_CALL -> startMaxCall(true)
                     MENU_OPEN_SEARCH -> {
                         searchItem.visibility = View.VISIBLE
                         searchItem.openSearch(true)
@@ -354,6 +356,10 @@ class MaxChatFragment(
         searchItem = search
         // Как в Telegram: в шапке только круглое «⋮», поиск — пунктом меню.
         val more = menu.addItem(MENU_MORE, org.telegram.messenger.R.drawable.ic_ab_other)
+        if (chat.isDialog && !chat.isSaved && chat.peerId > 0) {
+            more.addSubItem(MENU_MAX_CALL, org.telegram.messenger.R.drawable.msg_calls, "Аудиозвонок MAX")
+            more.addSubItem(MENU_MAX_VIDEO_CALL, org.telegram.messenger.R.drawable.msg_videocall, "Видеозвонок MAX")
+        }
         more.addSubItem(MENU_OPEN_SEARCH, org.telegram.messenger.R.drawable.msg_search, "Поиск")
         more.addSubItem(MENU_SCHEDULED, org.telegram.messenger.R.drawable.msg_search, "Отложенные сообщения")
         muteItem = more.addSubItem(MENU_MUTE, org.telegram.messenger.R.drawable.msg_mute, "Без звука")
@@ -1240,6 +1246,12 @@ class MaxChatFragment(
     }
 
     override fun onRequestPermissionsResultFragment(requestCode: Int, permissions: Array<String>?, grantResults: IntArray?) {
+        if (requestCode == REQ_MAX_CALL || requestCode == REQ_MAX_VIDEO_CALL) {
+            if (grantResults?.firstOrNull() == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                startMaxCall(requestCode == REQ_MAX_VIDEO_CALL && grantResults.all { it == android.content.pm.PackageManager.PERMISSION_GRANTED })
+            } else toast("Для звонка нужен доступ к микрофону")
+            return
+        }
         if (requestCode == REQ_LOCATION) {
             if (grantResults?.firstOrNull() == android.content.pm.PackageManager.PERMISSION_GRANTED) sendMyLocation()
             else toast("Без доступа к геолокации отправить её нельзя")
@@ -1251,6 +1263,22 @@ class MaxChatFragment(
         } else {
             toast("Без доступа к микрофону голосовые не записать")
         }
+    }
+
+    private fun startMaxCall(video: Boolean) {
+        if (!selectionCallbackValid() || !chat.isDialog || chat.isSaved) return
+        val activity = parentActivity ?: return
+        val microphone = android.Manifest.permission.RECORD_AUDIO
+        val camera = android.Manifest.permission.CAMERA
+        val granted = android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (activity.checkSelfPermission(microphone) != granted ||
+            (video && activity.checkSelfPermission(camera) != granted)) {
+            activity.requestPermissions(if (video) arrayOf(microphone, camera) else arrayOf(microphone),
+                if (video) REQ_MAX_VIDEO_CALL else REQ_MAX_CALL)
+            return
+        }
+        val id = MaxCalls.startPersonal(chat.peerId, chat.title, video)
+        if (id == null) toast("Звонок сейчас недоступен") else presentFragment(MaxCallFragment(id))
     }
 
     private fun startReply(message: MaxMessage) {
@@ -2414,6 +2442,7 @@ class MaxChatFragment(
                     shared.phone.isNotEmpty() -> findShared(shared)
                 }
             }
+            attach.type == "CALL" -> presentFragment(MaxCallHistoryFragment())
             attach.type == "SHARE" -> attach.raw.optString("url", "").takeIf { it.isNotEmpty() }?.let {
                 MaxMedia.openExternal(context, it)
             }
@@ -3873,6 +3902,10 @@ class MaxChatFragment(
         private const val MENU_CLEAR = 7
         private const val MENU_DELETE_CHAT = 8
         private const val MENU_SCHEDULED = 9
+        private const val MENU_MAX_CALL = 10
+        private const val MENU_MAX_VIDEO_CALL = 11
+        private const val REQ_MAX_CALL = 7191
+        private const val REQ_MAX_VIDEO_CALL = 7192
         private const val MAX_FILE = 100L * 1024 * 1024
 
         private val NAME_COLORS = intArrayOf(
