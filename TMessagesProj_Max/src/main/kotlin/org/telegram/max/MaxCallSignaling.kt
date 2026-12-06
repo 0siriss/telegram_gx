@@ -7,10 +7,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import ru.kolibri.Call
 import java.util.concurrent.atomic.AtomicBoolean
@@ -183,6 +186,7 @@ class MaxCallSignaling private constructor(
     )
 
     private val closed = AtomicBoolean(false)
+    private val commandLock = Mutex()
     private val eventChannel = Channel<JSONObject>(capacity = 64)
     val events = eventChannel.receiveAsFlow()
     private val notificationJob: Job = scope.launch {
@@ -204,10 +208,7 @@ class MaxCallSignaling private constructor(
         }
     }
 
-    fun isConnected(): Boolean = !closed.get() && call.isConnected
-
     suspend fun sendCommand(command: String, extra: JSONObject = JSONObject()): JSONObject {
-        check(isConnected()) { "Сигнальный канал закрыт" }
         require(command.isNotBlank())
         return command(command) { call.sendCommand(command, extra.toString()) }
     }
@@ -282,12 +283,17 @@ class MaxCallSignaling private constructor(
         if (!closed.compareAndSet(false, true)) return
         notificationJob.cancel()
         scope.cancel()
-        call.close()
+        // A cancelled poll can still be inside JNI. Keep the Tokio runtime alive until
+        // the reader and any command have returned, including cancellation in flight.
+        closeScope.launch {
+            notificationJob.cancelAndJoin()
+            commandLock.withLock { call.close() }
+        }
     }
 
-    private suspend fun command(name: String, operation: suspend () -> String): JSONObject {
-        check(isConnected()) { "Сигнальный канал закрыт" }
-        return try {
+    private suspend fun command(name: String, operation: suspend () -> String): JSONObject = commandLock.withLock {
+        check(!closed.get() && call.isConnected) { "Сигнальный канал закрыт" }
+        try {
             JSONObject(operation())
         } catch (error: CancellationException) {
             throw error
@@ -297,6 +303,7 @@ class MaxCallSignaling private constructor(
     }
 
     companion object {
+        private val closeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         private val CLIENT_QUERY_KEYS = setOf(
             "version", "capabilities", "device", "platform", "clientType", "appVersion", "osVersion", "tgt",
         )
