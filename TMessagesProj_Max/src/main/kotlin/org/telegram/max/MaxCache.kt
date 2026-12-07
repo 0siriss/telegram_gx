@@ -46,6 +46,12 @@ object MaxCache {
         fun loadPeople(): JSONArray? = load { cache.loadPeople() }
         fun saveBook(value: JSONArray?) { if (value != null) save { cache.saveBook(value.toString()) } }
         fun loadBook(): JSONArray? = load { cache.loadBook() }
+        fun saveStoryPreviews(value: JSONArray?) { if (value != null) save { cache.saveStoryPreviews(value.toString()) } }
+        fun loadStoryPreviews(): JSONArray? = load { cache.loadStoryPreviews() }
+        fun savePeerStories(value: JSONArray?) { if (value != null) save { cache.savePeerStories(value.toString()) } }
+        fun loadPeerStories(): JSONArray? = load { cache.loadPeerStories() }
+        fun saveStoryProgress(value: JSONArray?) { if (value != null) save { cache.saveStoryProgress(value.toString()) } }
+        fun loadStoryProgress(): JSONArray? = load { cache.loadStoryProgress() }
         @Synchronized fun saveHistory(chatId: Long, value: JSONArray?) {
             if (value != null) save { cache.saveHistory(chatId, value.toString()) }
         }

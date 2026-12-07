@@ -16,6 +16,27 @@ class MaxNamespaceCacheTest {
 
     private fun cache(root: File) = MaxNamespaceCache.createForTests(root, jvmPaths)
 
+    @Test fun storySnapshotsStayInCapturedNamespaceAndRetireTogether() {
+        val root = Files.createTempDirectory("story_namespace").toFile()
+        try {
+            val owner = cache(root)
+            val first = UUID.randomUUID().toString()
+            val second = UUID.randomUUID().toString()
+            val old = owner.open(first)
+            val next = owner.open(second)
+            assertTrue(old.saveStoryPreviews("[{\"owner\":{\"ownerId\":7,\"type\":0}}]"))
+            assertTrue(old.savePeerStories("[{\"stories\":[]}]"))
+            assertTrue(old.saveStoryProgress("[{\"lastStoryId\":null,\"readIds\":[10]}]"))
+            assertNull(next.loadStoryPreviews()); assertNull(next.loadPeerStories()); assertNull(next.loadStoryProgress())
+            assertTrue(next.saveStoryPreviews("[]"))
+            assertNotNull(old.loadStoryProgress())
+            owner.retireNamespace(first)
+            assertNull(old.loadStoryPreviews()); assertNull(old.loadPeerStories()); assertNull(old.loadStoryProgress())
+            assertFalse(old.saveStoryProgress("[]"))
+            assertEquals("[]", next.loadStoryPreviews())
+        } finally { root.deleteRecursively() }
+    }
+
     @Test fun capturedHandleNeverChangesNamespaceAndRetirementBlocksOldAndNewHandles() {
         val root = Files.createTempDirectory("namespace").toFile()
         try {

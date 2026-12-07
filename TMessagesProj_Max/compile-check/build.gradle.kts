@@ -2,8 +2,15 @@
 // Android из Robolectric android-all, вместо Telegram — заглушки, которые gen/ генерирует
 // из исходников TMessagesProj с точными сигнатурами. Запуск: ./check.sh
 plugins { kotlin("jvm") version "2.1.0" }
-repositories { mavenCentral() }
+repositories { google(); mavenCentral() }
+val webkitAar by configurations.creating { isTransitive = false }
+val webkitClasses = tasks.register<Sync>("extractWebkitClasses") {
+    from({ zipTree(webkitAar.singleFile) }) { include("classes.jar") }
+    into(layout.buildDirectory.dir("webkit"))
+}
 dependencies {
+    webkitAar("androidx.webkit:webkit:1.14.0@aar")
+    compileOnly(files(webkitClasses.map { it.destinationDir.resolve("classes.jar") }).builtBy(webkitClasses))
     compileOnly("org.robolectric:android-all:14-robolectric-10818077")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.9.0")
     testImplementation("junit:junit:4.13.2")

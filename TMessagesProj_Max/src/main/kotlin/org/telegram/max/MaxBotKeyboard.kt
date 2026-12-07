@@ -46,14 +46,20 @@ class MaxBotKeyboard private constructor(
                     val webApp = optionalString(item, "webApp") ?: if (item.has("webApp") && !item.isNull("webApp")) return null else null
                     val payload = optionalString(item, "payload") ?: if (item.has("payload") && !item.isNull("payload")) return null else null
                     val contactId = if (!item.has("contactId") || item.isNull("contactId")) null else {
-                        if (item.opt("contactId") !is Number) return null
-                        item.optLong("contactId").takeIf { it != 0L } ?: return null
+                        when (val value = item.opt("contactId")) {
+                            is Int -> value.toLong()
+                            is Long -> value
+                            is String -> value.toLongOrNull()
+                            else -> null
+                        }?.takeIf { it != 0L } ?: return null
                     }
                     row += Button(type, text, url, webApp, contactId, payload)
                 }
                 rows += row.toList()
             }
-            if (callbackId.isBlank() && rows.none { row -> row.any { it.type == "LINK" || it.type == "CLIPBOARD" } }) return null
+            if (callbackId.isBlank() && rows.none { row -> row.any {
+                it.type == "LINK" || it.type == "CLIPBOARD" || (it.type == "OPEN_APP" && (it.contactId ?: 0L) > 0L)
+            } }) return null
             MaxBotKeyboard(callbackId, rows)
         } catch (_: Exception) {
             null

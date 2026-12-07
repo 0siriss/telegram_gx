@@ -39,6 +39,11 @@ class MaxProfileFragment(private val chatId: Long, private val userId: Long) :
     private var destroyed = false
     private var managementBusy = false
     private var detailsGeneration = 0
+    private var commonChats: List<MaxCommonChat> = emptyList()
+    private val sharedContentEpoch = MaxClient.accountEpoch
+    private var commonChatsLoading = false
+    private var commonChatsError = false
+    private var commonChatsLoaded = false
 
     /** Сырой объект контакта из опкода 32: описание, ссылка, регистрация, страна. */
     private var info: org.json.JSONObject? = null
@@ -60,6 +65,7 @@ class MaxProfileFragment(private val chatId: Long, private val userId: Long) :
         var loading = false
         var end = false
         var error = false
+        var total = 0
     }
     private val content = Content.values().associateWith { ContentPage() }
     private var selectedContent = Content.MEDIA
@@ -88,6 +94,18 @@ class MaxProfileFragment(private val chatId: Long, private val userId: Long) :
         actionBar.setCastShadows(false)
         listView.layoutManager = LinearLayoutManager(context)
         listView.adapter = adapter
+        listView.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+                val manager = recyclerView.layoutManager as? LinearLayoutManager ?: return
+                val page = content.getValue(selectedContent)
+                if (!page.loading && !page.error && !page.end && page.messages.isNotEmpty() && manager.findLastVisibleItemPosition() >= rows.size - 5) {
+                    val section = selectedContent
+                    recyclerView.post {
+                        if (!destroyed && section == selectedContent && !page.error) loadContent(section)
+                    }
+                }
+            }
+        })
         listView.setOnItemLongClickListener(RecyclerListView.OnItemLongClickListener { _, position ->
             val row = rows.getOrNull(position) as? Row.Member ?: return@OnItemLongClickListener false
             val current = chat
@@ -146,9 +164,43 @@ class MaxProfileFragment(private val chatId: Long, private val userId: Long) :
             }
         }
         loadContent(selectedContent)
+        if (userId != 0L) loadCommonChats()
+    }
+
+    private fun loadCommonChats() {
+        if (destroyed || sharedContentEpoch != MaxClient.accountEpoch) return
+        if (commonChatsLoading) return
+        commonChatsLoading = true
+        commonChatsError = false
+        MaxClient.commonChats(userId) { chats, error ->
+            AndroidUtilities.runOnUIThread {
+                if (destroyed || sharedContentEpoch != MaxClient.accountEpoch) return@runOnUIThread
+                commonChatsLoading = false
+                commonChatsError = error != null
+                commonChatsLoaded = error == null
+                if (error == null) commonChats = chats
+                rebuild()
+            }
+        }
+    }
+
+    private fun openCommonChat(chatId: Long) {
+        if (destroyed || isPaused() || sharedContentEpoch != MaxClient.accountEpoch) return
+        if (MaxClient.chatById(chatId) != null) {
+            presentFragment(MaxChatFragment(chatId))
+            return
+        }
+        MaxClient.resolveVisibleChat(chatId, sharedContentEpoch) { result ->
+            AndroidUtilities.runOnUIThread {
+                if (destroyed || isPaused() || sharedContentEpoch != MaxClient.accountEpoch) return@runOnUIThread
+                if (result != null) presentFragment(MaxChatFragment(chatId))
+                else toast("Чат недоступен")
+            }
+        }
     }
 
     private fun loadContent(section: Content) {
+        if (destroyed || sharedContentEpoch != MaxClient.accountEpoch) return
         val page = content.getValue(section)
         if (page.loading || page.end) return
         val mediaChat = if (userId != 0L) MaxClient.chatForContact(userId) else chat
@@ -156,20 +208,34 @@ class MaxProfileFragment(private val chatId: Long, private val userId: Long) :
         if (mediaChat == null || anchor == 0L) { page.end = true; rebuild(); return }
         page.loading = true
         page.error = false
-        rebuild()
-        MaxClient.chatMedia(mediaChat.id, anchor, MEDIA_LIMIT, section.types) { messages, error ->
+        rebuildPreservingPosition()
+        MaxClient.chatMediaPage(mediaChat.id, anchor, MEDIA_LIMIT, section.types) { result, error ->
             AndroidUtilities.runOnUIThread {
+                if (destroyed || sharedContentEpoch != MaxClient.accountEpoch) return@runOnUIThread
                 page.loading = false
                 page.error = error != null
                 if (error == null) {
                     page.started = true
                     val ids = page.messages.mapTo(HashSet()) { it.id }
+                    val messages = result?.messages.orEmpty()
                     val fresh = messages.filter { ids.add(it.id) }
                     page.messages.addAll(fresh)
-                    page.end = fresh.isEmpty()
+                    page.total = maxOf(page.total, result?.total ?: 0)
+                    val attachmentCount = page.messages.sumOf { message -> message.attaches.count { it.type in section.types } }
+                    page.end = fresh.isEmpty() || (page.total > 0 && attachmentCount >= page.total)
                 }
-                rebuild()
+                rebuildPreservingPosition()
             }
+        }
+    }
+
+    private fun rebuildPreservingPosition() {
+        val manager = listView.layoutManager as? LinearLayoutManager
+        val position = manager?.findFirstVisibleItemPosition() ?: RecyclerView.NO_POSITION
+        val offset = if (position != RecyclerView.NO_POSITION) manager?.findViewByPosition(position)?.top ?: 0 else 0
+        rebuild()
+        if (position != RecyclerView.NO_POSITION) {
+            listView.post { (listView.layoutManager as? LinearLayoutManager)?.scrollToPositionWithOffset(position, offset) }
         }
     }
 
@@ -208,6 +274,9 @@ class MaxProfileFragment(private val chatId: Long, private val userId: Long) :
 
     private fun linkText(link: String): String =
         if (link.startsWith("http")) link else "https://max.ru/" + link.trimStart('@', '/')
+
+    private fun canSeeInviteLink(current: MaxChat): Boolean =
+        current.isAdmin(MaxStore.accountId) || "MEMBERS_CAN_SEE_PRIVATE_LINK" in current.options
 
     private fun reloadMembers() {
         membersGeneration++
@@ -582,6 +651,22 @@ class MaxProfileFragment(private val chatId: Long, private val userId: Long) :
             rows.add(Row.Shadow)
             addMediaRows()
             if (userId != MaxStore.accountId) {
+                when {
+                    commonChatsLoading -> rows.add(Row.Section("Загрузка общих чатов…"))
+                    commonChatsError -> rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_search, "Повторить загрузку общих чатов") { loadCommonChats() })
+                    commonChatsLoaded -> {
+                        rows.add(Row.Section("Общие чаты"))
+                        if (commonChats.isEmpty()) rows.add(Row.Section("Общих чатов нет"))
+                        else commonChats.forEach { shared ->
+                                rows.add(Row.Info(shared.title, MaxText.members(shared.participantsCount)) {
+                                    openCommonChat(shared.id)
+                                })
+                        }
+                        rows.add(Row.Shadow)
+                    }
+                }
+            }
+            if (userId != MaxStore.accountId) {
                 val inBook = MaxClient.contacts.any { it.id == userId }
                 rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_edit, if (inBook) "Изменить контакт" else "Добавить в контакты") { editContact(inBook) })
                 if (inBook) rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_delete, "Удалить контакт", red = true) {
@@ -610,7 +695,7 @@ class MaxProfileFragment(private val chatId: Long, private val userId: Long) :
             val description = chatRaw?.optString("description", "")?.trim()?.ifEmpty { null } ?: current?.description
             if (!description.isNullOrEmpty()) rows.add(Row.Info(description, "Описание", multiline = true) { copy(description, "Текст") })
             val link = chatRaw?.optString("link", "")?.ifEmpty { null } ?: current?.link
-            if (!link.isNullOrEmpty() && (current?.isChannel == true || current?.isAdmin(MaxStore.accountId) == true || current?.options?.contains("MEMBERS_CAN_SEE_PRIVATE_LINK") == true)) {
+            if (!link.isNullOrEmpty() && current != null && canSeeInviteLink(current)) {
                 val full = linkText(link)
                 rows.add(Row.Info(full, "Ссылка") { copy(full, "Адрес") })
             }
@@ -619,7 +704,7 @@ class MaxProfileFragment(private val chatId: Long, private val userId: Long) :
                 if (current.canEditInfo(MaxStore.accountId)) rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_photos, "Изменить фото") { pickChatPhoto() })
                 if (current.isAdmin(MaxStore.accountId)) rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_edit, "Настройки чата") { chatSettings() })
                 val invite = chatRaw?.optString("link", "")?.ifEmpty { null } ?: current.link
-                if (!invite.isNullOrEmpty() && (current.isChannel || current.isAdmin(MaxStore.accountId) || "MEMBERS_CAN_SEE_PRIVATE_LINK" in current.options)) {
+                if (!invite.isNullOrEmpty() && canSeeInviteLink(current)) {
                     rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_contact_add, "Пригласить по ссылке") { inviteLink(invite) })
                 }
                 if (current.ownerId != 0L) rows.add(Row.Info(MaxContacts.get(current.ownerId)?.name ?: current.ownerId.toString(), "Владелец") {

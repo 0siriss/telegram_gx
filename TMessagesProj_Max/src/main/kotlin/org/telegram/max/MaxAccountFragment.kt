@@ -54,6 +54,7 @@ class MaxAccountFragment : BaseFragment(), MaxClient.Listener {
     private var logoutBusy = false
     private var logoutOperation = 0
     private val accountId = MaxStore.accountId
+    private var profilePhotoId: Long? = null
 
     override fun createView(context: Context): View {
         actionBar.setBackButtonImage(org.telegram.messenger.R.drawable.ic_ab_back)
@@ -117,6 +118,11 @@ class MaxAccountFragment : BaseFragment(), MaxClient.Listener {
             if (destroyed || MaxStore.accountId != accountId || current != generation) return@runOnUIThread
             blockedError = error != null
             if (list != null) blocked = list
+            rebuild()
+        } }
+        MaxClient.contactInfo(accountId) { raw, _ -> AndroidUtilities.runOnUIThread {
+            if (destroyed || MaxStore.accountId != accountId || current != generation) return@runOnUIThread
+            profilePhotoId = raw?.optLong("photoId", 0L)?.takeIf { it > 0L }
             rebuild()
         } }
     }
@@ -341,12 +347,14 @@ class MaxAccountFragment : BaseFragment(), MaxClient.Listener {
         rows.add(Row.Shadow)
         rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_edit, "Изменить имя") { editName() })
         rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_addphoto, "Сменить фото") { pickPhoto() })
+        profilePhotoId?.let { rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_delete, "Удалить фото", red = true) { confirmRemovePhoto(it) }) }
         rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_edit, "Конфиденциальность") { privacy() })
         rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_block, "Облачный пароль") { openPassword() })
         rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_retry, "Обновить данные аккаунта") { load(); rebuild() })
         rows.add(Row.Shadow)
 
         rows.add(Row.Section("Активные сеансы"))
+        rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_link, "Вход в MAX Web по ссылке из QR") { askWebLoginLink() })
         val list = sessions
         when {
             sessionsError -> rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_retry, "Не удалось загрузить сеансы — повторить") { load(); rebuild() })
@@ -485,11 +493,85 @@ class MaxAccountFragment : BaseFragment(), MaxClient.Listener {
                     require(oriented.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, out))
                     out.toByteArray()
                 } } finally { if (oriented !== bitmap) oriented.recycle(); bitmap.recycle() }
-                MaxClient.updateProfilePhoto(bytes) { e -> toast(if (e == null) "Фото обновлено" else "Не получилось: " + MaxLog.describe(e)) }
+                MaxClient.updateProfilePhoto(bytes) { e ->
+                    AndroidUtilities.runOnUIThread {
+                        if (destroyed || MaxStore.accountId != accountId) return@runOnUIThread
+                        if (e == null) {
+                            toast("Фото обновлено")
+                            load()
+                        } else toast("Не получилось: " + MaxLog.describe(e))
+                    }
+                }
             } catch (e: Throwable) {
                 toast("Не получилось: " + MaxLog.describe(e))
             }
         }.start()
+    }
+
+    private fun confirmRemovePhoto(photoId: Long) {
+        val context = parentActivity ?: return
+        if (busy || destroyed || MaxStore.accountId != accountId) return
+        showDialog(AlertDialog.Builder(context)
+            .setTitle("Удалить фото профиля")
+            .setMessage("Удалить текущее фото профиля MAX?")
+            .setPositiveButton("Удалить") { _, _ ->
+                if (busy || destroyed || MaxStore.accountId != accountId || profilePhotoId != photoId) return@setPositiveButton
+                busy = true
+                MaxClient.removeProfilePhoto(photoId) { freshPhotoId, error -> AndroidUtilities.runOnUIThread {
+                    if (destroyed || MaxStore.accountId != accountId) return@runOnUIThread
+                    busy = false
+                    if (error == null) {
+                        profilePhotoId = freshPhotoId
+                        toast("Фото удалено")
+                        rebuild()
+                    } else toast("Не получилось удалить фото: " + MaxLog.describe(error))
+                } }
+            }
+            .setNegativeButton("Отмена", null)
+            .create())
+    }
+
+    private var webLoginPending = false
+
+    private fun askWebLoginLink() {
+        val context = parentActivity ?: return
+        if (webLoginPending || !MaxClient.isLoggedIn) return
+        val epoch = MaxClient.accountEpoch
+        val input = EditText(context).apply {
+            hint = "https://max.ru/:auth/…"
+            isSingleLine = true
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
+        }
+        showDialog(AlertDialog.Builder(context).setTitle("Ссылка из QR-кода MAX Web").setView(input)
+            .setPositiveButton("Продолжить") { _, _ ->
+                val link = MaxWebQrLink.parse(input.text.toString())
+                input.text.clear()
+                if (link == null) {
+                    Toast.makeText(context, "Некорректная ссылка MAX Web", Toast.LENGTH_SHORT).show()
+                } else if (epoch == MaxClient.accountEpoch) {
+                    AndroidUtilities.runOnUIThread {
+                        if (parentActivity != null && epoch == MaxClient.accountEpoch) {
+                            confirmWebLogin(context, link, epoch)
+                        }
+                    }
+                }
+            }.setNegativeButton("Отмена", null).create())
+    }
+
+    private fun confirmWebLogin(context: Context, link: String, epoch: Long) {
+        showDialog(AlertDialog.Builder(context).setTitle("Разрешить вход в MAX Web?")
+            .setMessage("Подтверждайте только QR-код, который открыт в вашем браузере. Вход будет выполнен в текущий аккаунт MAX.")
+            .setPositiveButton("Разрешить вход") { _, _ ->
+                if (webLoginPending || epoch != MaxClient.accountEpoch || !MaxClient.isLoggedIn) return@setPositiveButton
+                webLoginPending = true
+                MaxClient.approveWebSession(link, epoch) { success -> AndroidUtilities.runOnUIThread {
+                    webLoginPending = false
+                    if (parentActivity == null || epoch != MaxClient.accountEpoch) return@runOnUIThread
+                    Toast.makeText(context, if (success) "Вход в MAX Web подтверждён" else "MAX не подтвердил вход",
+                        Toast.LENGTH_SHORT).show()
+                    if (success) { load(); rebuild() }
+                } }
+            }.setNegativeButton("Отмена", null).create())
     }
 
     private fun confirmCloseSessions() {

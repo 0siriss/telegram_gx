@@ -66,13 +66,19 @@ class MaxNamespaceCache private constructor(root: File, private val pathInspecto
         fun loadPeople(): String? = load("people.json")
         fun saveBook(json: String): Boolean = save("book.json", json)
         fun loadBook(): String? = load("book.json")
+        fun saveStoryPreviews(json: String): Boolean = save("story_previews.json", json)
+        fun loadStoryPreviews(): String? = load("story_previews.json")
+        fun savePeerStories(json: String): Boolean = save("story_peers.json", json)
+        fun loadPeerStories(): String? = load("story_peers.json")
+        fun saveStoryProgress(json: String): Boolean = save("story_progress.json", json)
+        fun loadStoryProgress(): String? = load("story_progress.json")
         fun saveHistory(chatId: Long, json: String): Boolean = save("history_${chatId}.json", json)
         fun loadHistory(chatId: Long): String? = load("history_${chatId}.json")
 
         private fun save(name: String, json: String): Boolean = synchronized(lock) {
             if (!usable()) return@synchronized false
             try {
-                require(name.matches(Regex("(?:chats|people|book)\\.json|history_-?[0-9]+\\.json")))
+                require(name.matches(Regex("(?:chats|people|book|story_previews|story_peers|story_progress)\\.json|history_-?[0-9]+\\.json")))
                 require(validJson(json))
                 val bytes = json.toByteArray(StandardCharsets.UTF_8)
                 if (bytes.size > MAX_BYTES) return@synchronized false

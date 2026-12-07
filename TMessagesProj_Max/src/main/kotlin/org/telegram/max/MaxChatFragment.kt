@@ -57,6 +57,7 @@ class MaxChatFragment(
     private val chatId: Long,
     private val contactId: Long = 0L,
     private var incomingShare: Intent? = null,
+    private var initialSearchResult: MaxMessage? = null,
 ) :
     BaseFragment(), MaxClient.Listener {
 
@@ -1379,6 +1380,9 @@ class MaxChatFragment(
 
     override fun onBecomeFullyVisible() {
         super.onBecomeFullyVisible()
+        val result = initialSearchResult
+        initialSearchResult = null
+        if (result != null && selectionCallbackValid()) jumpTo(result.id, result.time)
         val share = incomingShare ?: return
         incomingShare = null
         if (!selectionCallbackValid()) return
@@ -1413,6 +1417,7 @@ class MaxChatFragment(
     }
 
     override fun onPause() {
+        botActionGeneration++
         if (::input.isInitialized && editing == null) {
             val text = input.text.toString()
             MaxDrafts.set(draftAccount, chatId, text, composerEntities.elements(text))
@@ -2660,6 +2665,15 @@ class MaxChatFragment(
         options
             .addIf(message.id > 0 && !message.failed, org.telegram.messenger.R.drawable.msg_copy, "Выбрать") { toggleSelection(message) }
             .addIf(sent, org.telegram.messenger.R.drawable.menu_reply, "Ответить") { startReply(message) }
+            .addIf(sent && message.time > 0 && !chat.isSaved, org.telegram.messenger.R.drawable.msg_markunread, "Пометить непрочитанным отсюда") {
+                MaxClient.markUnread(chatId, message.time) { error ->
+                    AndroidUtilities.runOnUIThread {
+                        if (!selectionCallbackValid()) return@runOnUIThread
+                        if (error == null) finishFragment() else toast("Не удалось отметить сообщение непрочитанным")
+                    }
+                }
+            }
+            .addIf(sent && chat.isGroup, org.telegram.messenger.R.drawable.msg_markread, "Кто прочитал") { showReaders(message) }
             .addIf(message.text.isNotEmpty() && "MESSAGE_COPY_NOT_ALLOWED" !in chat.options, org.telegram.messenger.R.drawable.msg_copy, "Копировать") {
                 AndroidUtilities.addToClipboard(message.text)
                 toast("Текст скопирован")
@@ -2754,7 +2768,44 @@ class MaxChatFragment(
                 AndroidUtilities.addToClipboard(value)
                 toast("Текст скопирован")
             }
-            "OPEN_APP" -> toast("Это действие пока не поддерживается")
+            "OPEN_APP" -> {
+                if (isPaused() || !MaxClient.isWebAppAccountCurrent(accountEpoch)) return
+                fun buttonIsCurrent(): Boolean {
+                    val latest = messages.firstOrNull { it.id == message.id } ?: return false
+                    val current = MaxBotKeyboard.parse(latest.inlineKeyboard) ?: return false
+                    return latest.senderId == message.senderId && current.callbackId == keyboard.callbackId &&
+                        current.rows.getOrNull(row)?.getOrNull(column) == button
+                }
+                if (!buttonIsCurrent()) return
+                val botId = button.contactId ?: run {
+                    toast("Не удалось открыть мини-приложение")
+                    return
+                }
+                val startParam = try {
+                    MaxWebAppProtocol.startParam(button, chatId)
+                } catch (_: IllegalArgumentException) {
+                    toast("Ссылка на мини-приложение недоступна")
+                    return
+                }
+                val key = Triple(message.id, row, column)
+                if (!botButtonsBusy.add(key)) return
+                val action = ++botActionGeneration
+                refreshMessage(message.id)
+                MaxClient.launchWebApp(chatId, botId, startParam) { launch, error ->
+                    AndroidUtilities.runOnUIThread {
+                        if (!selectionCallbackValid()) return@runOnUIThread
+                        botButtonsBusy.remove(key)
+                        refreshMessage(message.id)
+                        if (isPaused() || selection.count > 0 || action != botActionGeneration ||
+                            !MaxClient.isWebAppAccountCurrent(accountEpoch) || !buttonIsCurrent()) return@runOnUIThread
+                        if (error != null || launch == null || launch.epoch != accountEpoch) {
+                            toast("Не удалось открыть мини-приложение")
+                        } else {
+                            presentFragment(MaxWebAppFragment(button.text, launch))
+                        }
+                    }
+                }
+            }
             else -> {
                 if (keyboard.callbackId.isBlank()) {
                     toast("Это действие пока не поддерживается")
@@ -2785,6 +2836,26 @@ class MaxChatFragment(
                         }
                     }
                 }
+            }
+        }
+    }
+
+    private fun showReaders(message: MaxMessage) {
+        val context = parentActivity ?: return
+        MaxClient.loadChatReadMarks(chatId) { marks ->
+            AndroidUtilities.runOnUIThread {
+                if (!selectionCallbackValid() || isPaused()) return@runOnUIThread
+                val me = MaxStore.accountId
+                val readers = marks.entries.filter { (id, time) ->
+                    id != me && id != message.senderId && time >= message.time
+                }.sortedByDescending { it.value }.map { it.key }
+                MaxClient.resolveMissing(readers)
+                val dialog = AlertDialog.Builder(context).setTitle("Кто прочитал").setNegativeButton("Закрыть", null)
+                if (readers.isEmpty()) dialog.setMessage("Отметок прочтения пока нет")
+                else dialog.setItems(readers.map { MaxContacts.get(it)?.name ?: "Участник $it" }.toTypedArray()) { _, index ->
+                    readers.getOrNull(index)?.let { presentFragment(MaxProfileFragment(0L, it)) }
+                }
+                showDialog(dialog.create())
             }
         }
     }

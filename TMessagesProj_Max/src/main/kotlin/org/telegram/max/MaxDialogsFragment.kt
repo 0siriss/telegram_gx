@@ -64,6 +64,8 @@ class MaxDialogsFragment(
     /** Открытая папка (индекс в MaxClient.folders) или -1 — «Все чаты». */
     private var folderIndex = -1
     private var shownFolders: List<String> = emptyList()
+    private val folderScrollStates = HashMap<String, android.os.Parcelable>()
+    private var selectedFolderKey = ALL_FOLDERS_SCROLL_KEY
     private var query = ""
     private var chatsLoaded = false
 
@@ -92,6 +94,8 @@ class MaxDialogsFragment(
                     MENU_ADD_STORY -> addStory()
                     MENU_MAX_CALLS -> presentFragment(MaxCallHistoryFragment())
                     MENU_MAX_CONFERENCE -> withCallMicrophone { showConference() }
+                    MENU_FOLDER_MANAGER -> MaxFolderManager.show(this@MaxDialogsFragment)
+                    MENU_MESSAGE_SEARCH -> presentFragment(MaxGlobalMessageSearchFragment())
                 }
             }
         })
@@ -101,6 +105,7 @@ class MaxDialogsFragment(
         val more = menu.addItem(MENU_MORE, org.telegram.messenger.R.drawable.ic_ab_other)
         if (pick == null) more.addSubItem(MENU_ADD_STORY, org.telegram.messenger.R.drawable.msg_camera, "Добавить историю")
         if (pick == null) {
+            more.addSubItem(MENU_MESSAGE_SEARCH, org.telegram.messenger.R.drawable.msg_search, "Поиск по сообщениям")
             more.addSubItem(MENU_MAX_CALLS, org.telegram.messenger.R.drawable.msg_calls, "Звонки MAX")
             more.addSubItem(MENU_MAX_CONFERENCE, org.telegram.messenger.R.drawable.msg_videocall, "Создать конференцию MAX")
         }
@@ -110,6 +115,7 @@ class MaxDialogsFragment(
         more.addSubItem(MENU_FIND_PHONE, org.telegram.messenger.R.drawable.msg_search, "Найти по номеру")
         more.addSubItem(MENU_RELOAD, org.telegram.messenger.R.drawable.msg_retry, "Обновить")
         more.addSubItem(MENU_LOGOUT, org.telegram.messenger.R.drawable.msg_leave, "Выйти из MAX")
+        if (pick == null) more.addSubItem(MENU_FOLDER_MANAGER, org.telegram.messenger.R.drawable.msg_folders, "Папки чатов MAX")
         moreItem = more
         if (pick == null) {
             val headerParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ActionBar.getCurrentActionBarHeight(), Gravity.TOP or Gravity.START)
@@ -171,7 +177,15 @@ class MaxDialogsFragment(
             override fun didSelectTab(tabView: FilterTabsView.TabView, selected: Boolean): Boolean = false
             override fun isTabMenuVisible(): Boolean = false
             override fun onDeletePressed(id: Int) {}
-            override fun onPageReorder(fromId: Int, toId: Int) {}
+            override fun onPageReorder(fromId: Int, toId: Int) {
+                if (fromId < TAB_FOLDER || toId < TAB_FOLDER) return
+                val order = MaxClient.folders.map { it.id }.toMutableList()
+                val from = fromId - TAB_FOLDER
+                val to = toId - TAB_FOLDER
+                if (from !in order.indices || to !in order.indices || from == to) return
+                order.add(to, order.removeAt(from))
+                MaxClient.reorderFolders(order) { error -> if (error != null) AndroidUtilities.runOnUIThread { toast("Не удалось изменить порядок: " + MaxLog.describe(error)) } }
+            }
             override fun canPerformActions(): Boolean = true
         })
         fillTabs()
@@ -427,21 +441,32 @@ class MaxDialogsFragment(
             filterTabs.addTab(TAB_FOLDER + i, TAB_FOLDER + i, title, true, false, false)
         }
         filterTabs.addTab(TAB_CONTACTS, TAB_CONTACTS, "Контакты", true, false, false)
-        shownFolders = MaxClient.folders.map { it.id }
+        shownFolders = folderTabKeys()
     }
 
+    private fun folderTabKeys(): List<String> = MaxClient.folders.map { "${it.id}\u0000${it.title}\u0000${it.emoji.orEmpty()}" }
+
     /** Папки пришли или поменялись — пересобираем вкладки, сохраняя выбранную. */
-    private fun refreshTabs() {
+    private fun refreshTabs(force: Boolean = false) {
         if (!::filterTabs.isInitialized || pick != null) return
-        if (MaxClient.folders.map { it.id } == shownFolders) return
-        val current = filterTabs.getCurrentTabId()
+        if (!force && folderTabKeys() == shownFolders) return
+        if (tab == TAB_CHATS) {
+            (chatsList.layoutManager as? LinearLayoutManager)?.onSaveInstanceState()?.let { folderScrollStates[selectedFolderKey] = it }
+        }
+        val selectedKey = selectedFolderKey
+        val wasContacts = tab == TAB_CONTACTS
         filterTabs.removeTabs()
         fillTabs()
         filterTabs.finishAddingTabs(false)
-        if (current >= 0 && !filterTabs.selectTabWithStableId(current)) {
-            filterTabs.selectTabWithStableId(TAB_CHATS)
-            selectTab(TAB_CHATS)
+        val selectedIndex = MaxClient.folders.indexOfFirst { it.id == selectedKey }
+        val targetTab = when {
+            wasContacts -> TAB_CONTACTS
+            selectedKey == ALL_FOLDERS_SCROLL_KEY -> TAB_CHATS
+            selectedIndex >= 0 -> TAB_FOLDER + selectedIndex
+            else -> TAB_CHATS
         }
+        filterTabs.selectTabWithStableId(targetTab)
+        selectTab(targetTab)
         filterTabs.invalidate()
     }
 
@@ -453,6 +478,9 @@ class MaxDialogsFragment(
 
     private fun selectTab(which: Int) {
         if (!::chatsList.isInitialized || !::contactsList.isInitialized) return
+        if (tab == TAB_CHATS) {
+            (chatsList.layoutManager as? LinearLayoutManager)?.onSaveInstanceState()?.let { folderScrollStates[selectedFolderKey] = it }
+        }
         // Переключение из кода (карандаш → «Контакты»): двигаем и полоску переключателя.
         // scrollToTab сам вызовет делегат, тот вернётся сюда уже с совпавшей вкладкой.
         val position = tabPosition(which)
@@ -460,8 +488,16 @@ class MaxDialogsFragment(
             filterTabs.scrollToTab(filterTabs.getTab(position), position)
             return
         }
-        folderIndex = if (which >= TAB_FOLDER) which - TAB_FOLDER else -1
+        if (which != TAB_CONTACTS) {
+            folderIndex = if (which >= TAB_FOLDER) which - TAB_FOLDER else -1
+            selectedFolderKey = MaxClient.folders.getOrNull(folderIndex)?.id ?: ALL_FOLDERS_SCROLL_KEY
+        }
         tab = if (which == TAB_CONTACTS) TAB_CONTACTS else TAB_CHATS
+        if (tab == TAB_CHATS) {
+            val layoutManager = chatsList.layoutManager as? LinearLayoutManager
+            val saved = folderScrollStates[selectedFolderKey]
+            if (saved != null) layoutManager?.onRestoreInstanceState(saved) else layoutManager?.scrollToPosition(0)
+        }
         val which = tab
         chatsList.visibility = if (which == TAB_CHATS) View.VISIBLE else View.GONE
         contactsList.visibility = if (which == TAB_CONTACTS) View.VISIBLE else View.GONE
@@ -632,39 +668,30 @@ class MaxDialogsFragment(
         })
     }
 
-    /** Своя история: фото из галереи, как «Добавить историю» у Komet. */
+    private var storyPickerEpoch: Long? = null
+
     private fun addStory() {
-        val intent = android.content.Intent(android.content.Intent.ACTION_GET_CONTENT)
-        intent.addCategory(android.content.Intent.CATEGORY_OPENABLE)
-        intent.type = "image/*"
+        val intent = android.content.Intent(android.content.Intent.ACTION_GET_CONTENT).apply {
+            addCategory(android.content.Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(android.content.Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
+        }
+        storyPickerEpoch = MaxClient.accountEpoch
         try {
-            startActivityForResult(android.content.Intent.createChooser(intent, null), REQ_STORY)
-        } catch (e: Throwable) {
-            toast("Нет приложения для выбора фото")
+            startActivityForResult(android.content.Intent.createChooser(intent, "Фото или видео"), REQ_STORY)
+        } catch (_: android.content.ActivityNotFoundException) {
+            storyPickerEpoch = null
+            toast("Нет приложения для выбора фото или видео")
         }
     }
 
     override fun onActivityResultFragment(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
-        if (requestCode != REQ_STORY || resultCode != android.app.Activity.RESULT_OK) return
+        if (requestCode != REQ_STORY) return
+        val epoch = storyPickerEpoch ?: return
+        storyPickerEpoch = null
+        if (resultCode != android.app.Activity.RESULT_OK || epoch != MaxClient.accountEpoch) return
         val uri = data?.data ?: return
-        val context = parentActivity ?: return
-        toast("Публикуем историю…")
-        Thread {
-            try {
-                val raw = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: throw IllegalStateException("фото не открылось")
-                val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.size, bounds)
-                var sample = 1
-                while (bounds.outWidth / sample > 2560 || bounds.outHeight / sample > 2560) sample *= 2
-                val bitmap = android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.size, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample })
-                val bytes = if (bitmap == null) raw else java.io.ByteArrayOutputStream().also { bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 87, it) }.toByteArray()
-                MaxClient.publishPhotoStory(bytes) { error ->
-                    toast(if (error == null) "История опубликована" else "История не опубликована: " + MaxLog.describe(error))
-                }
-            } catch (e: Throwable) {
-                toast("История не опубликована: " + MaxLog.describe(e))
-            }
-        }.start()
+        presentFragment(MaxStoryComposerFragment(uri, epoch))
     }
 
     private fun toast(text: String) {
@@ -881,8 +908,22 @@ class MaxDialogsFragment(
     /** Долгое нажатие на чат — меню Telegram: прочитать, звук, очистить, удалить. */
     private fun showChatActions(chat: MaxChat, anchor: View) {
         val muted = MaxClient.isMuted(chat.id)
+        val favoriteFolder = MaxClient.folders.firstOrNull { it.id == selectedFolderKey }
+        val isPinned = favoriteFolder?.favorites?.contains(chat.id) == true
         ItemOptions.makeOptions(this, anchor)
+            .addIf(favoriteFolder != null, if (isPinned) org.telegram.messenger.R.drawable.msg_unpin else org.telegram.messenger.R.drawable.msg_pin, if (isPinned) "Открепить из папки" else "Закрепить в папке") {
+                favoriteFolder?.let { folder -> MaxClient.setFolderFavorite(folder.id, chat.id, !isPinned) { error ->
+                    if (error != null) AndroidUtilities.runOnUIThread { toast("Не удалось изменить закрепление: " + MaxLog.describe(error)) }
+                } }
+            }
             .addIf(chat.unread > 0, org.telegram.messenger.R.drawable.msg_markread, "Отметить прочитанным") { MaxClient.markChatRead(chat.id) }
+            .addIf(chat.unread == 0 && (chat.lastMessage?.time ?: 0L) > 0L,
+                org.telegram.messenger.R.drawable.msg_markunread, "Отметить непрочитанным") {
+                val mark = chat.lastMessage?.time ?: return@addIf
+                MaxClient.markUnread(chat.id, mark) { error ->
+                    if (error != null) AndroidUtilities.runOnUIThread { toast("Не удалось отметить чат непрочитанным") }
+                }
+            }
             .add(if (muted) org.telegram.messenger.R.drawable.msg_unmute else org.telegram.messenger.R.drawable.msg_mute, if (muted) "Включить звук" else "Без звука") {
                 MaxClient.setMuted(chat.id, !muted) { e -> if (e != null) toast("Не получилось: " + MaxLog.describe(e)) }
             }
@@ -934,9 +975,11 @@ class MaxDialogsFragment(
         if (!::empty.isInitialized) return
         val q = query.lowercase()
         val folder = MaxClient.folders.getOrNull(folderIndex)
+        val favoriteOrder = folder?.favorites
+            ?.withIndex()?.associate { it.value to it.index }.orEmpty()
         val local = MaxClient.chats.filter {
             (folder == null || folder.matches(it)) && (q.isEmpty() || it.title.lowercase().contains(q))
-        }
+        }.sortedWith(compareBy<MaxChat> { favoriteOrder[it.id] ?: Int.MAX_VALUE }.thenByDescending { it.sortTime })
         // При поиске — ниже своих чатов «Глобальный поиск»: люди и каналы MAX, как у Komet.
         val global = if (q.isEmpty() || pick != null) emptyList() else globalResults.filter { g -> local.none { it.id == g.id } }
         chatsAdapter.items = if (global.isEmpty()) local else local + GLOBAL_HEADER + global
@@ -1107,6 +1150,7 @@ class MaxDialogsFragment(
         private const val TAB_CHATS = 0
         private const val TAB_CONTACTS = 1
         private const val TAB_FOLDER = 10
+        private const val ALL_FOLDERS_SCROLL_KEY = "__max_all_chats__"
 
         private const val REQ_STORY = 7201
         private const val GLOBAL_HEADER = "Глобальный поиск"
@@ -1121,6 +1165,8 @@ class MaxDialogsFragment(
         private const val MENU_JOIN_LINK = 10
         private const val MENU_MAX_CALLS = 11
         private const val MENU_MAX_CONFERENCE = 12
+        private const val MENU_FOLDER_MANAGER = 13
+        private const val MENU_MESSAGE_SEARCH = 37
         private const val REQ_MAX_CALL = 7193
     }
 }

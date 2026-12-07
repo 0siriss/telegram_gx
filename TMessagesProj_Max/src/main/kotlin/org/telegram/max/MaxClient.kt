@@ -69,6 +69,12 @@ object MaxClient {
     private const val OP_CONTACT_PRESENCE = 35
     private const val OP_CONTACT_INFO_BY_PHONE = 46
     private const val OP_CHAT_INFO = 48
+    private const val OP_CHATS_LIST = 53
+    private const val OP_CHAT_SEARCH = 68
+    private const val OP_AUTH_QR_APPROVE = 290
+    private const val OP_PING = 1
+    private const val OP_CHAT_SEARCH_COMMON_PARTICIPANTS = 198
+    private const val OP_REMOVE_CONTACT_PHOTO = 43
     private const val OP_CHAT_HISTORY = 49
     private const val OP_CHAT_MARK = 50
     private const val OP_CHAT_MEMBERS = 59
@@ -103,6 +109,10 @@ object MaxClient {
 private const val OP_AUDIO_TRANSCRIPTION = 202
     private const val OP_STORIES_LIST = 208
     private const val OP_FOLDERS_GET = 272
+    private const val OP_FOLDERS_GET_BY_ID = 273
+    private const val OP_FOLDERS_UPDATE = 274
+    private const val OP_FOLDERS_REORDER = 275
+    private const val OP_FOLDERS_DELETE = 276
     private const val OP_SEND_VOTE = 304
     private const val OP_POLL_UPDATES = 306
     private const val OP_STORIES_GET_BY_OWNER = 210
@@ -670,6 +680,9 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
             val people = MaxContact.parseList(cache.loadPeople())
             val book = MaxContact.parseList(cache.loadBook())
             val cachedChats = MaxChat.parseList(cache.loadChats())
+            val storyPreviews = cache.loadStoryPreviews()
+            val peerStories = cache.loadPeerStories()
+            val storyProgress = cache.loadStoryProgress()
             val applied = synchronized(authAdmissionLock) {
                 if (authRetirementPending || accountEpoch != epoch || MaxAuthRuntime.namespace != namespace) {
                     false
@@ -679,6 +692,7 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
                     MaxContacts.putAll(book)
                     if (contacts.isEmpty()) contacts = book.filter { it.id != MaxStore.accountId }.sortedBy { it.name.lowercase() }
                     if (chats.isEmpty()) chats = cachedChats
+                    MaxStoriesStore.restore(storyPreviews, peerStories, storyProgress, System.currentTimeMillis())
                     true
                 }
             }
@@ -686,6 +700,7 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
                 chatsChanged()
                 forEachListener { it.onContactsChanged() }
             }
+            if (applied && MaxStoriesStore.previews.isNotEmpty()) storiesChanged()
         } catch (e: Throwable) {
             MaxLog.e("кеш MAX не восстановлен", e)
         }
@@ -1115,6 +1130,42 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
         val cache = MaxCache.capture(prepared.publication?.snapshot.let { (it as? MaxAuthSnapshot.Active)?.namespace })
         cache?.saveChats(answer.optJSONArray("chats"))
         cache?.savePeople(answer.optJSONArray("contacts"))
+        val chatMarker = answer.optLong("chatMarker")
+        if (chatMarker > 0L) io {
+            val saved = linkedMapOf<Long, JSONObject>()
+            fun retain(rows: JSONArray) {
+                for (index in 0 until rows.length()) {
+                    val row = rows.optJSONObject(index) ?: continue
+                    if (row.has("id")) saved.putIfAbsent(row.optLong("id"), row)
+                }
+            }
+            answer.optJSONArray("chats")?.let(::retain)
+            var marker = chatMarker
+            val seenMarkers = hashSetOf<Long>()
+            while (marker > 0L && seenMarkers.size < 200 && seenMarkers.add(marker) &&
+                isCurrentLogin(live, generation, epoch)) {
+                val payload = JSONObject().put("marker", marker).put("count", 50)
+                val page = try { JSONObject(requestOnce(OP_CHATS_LIST, payload, epoch, live)) }
+                    catch (_: Exception) { break }
+                val rows = page.optJSONArray("chats") ?: break
+                if (rows.length() == 0) break
+                val parsed = MaxChat.parseList(rows)
+                val accepted = synchronized(authAdmissionLock) {
+                    if (!isCurrentLogin(live, generation, epoch)) false
+                    else {
+                        chats = (chats + parsed).distinctBy { it.id }.sortedByDescending { it.sortTime }
+                        true
+                    }
+                }
+                if (!accepted) break
+                retain(rows)
+                chatsChanged()
+                resolveMissing(parsed.map { it.peerId }.filter { it != 0L }, live, generation, epoch)
+                if (rows.length() < 50) break
+                marker = page.optLong("marker")
+            }
+            if (isCurrentLogin(live, generation, epoch) && saved.isNotEmpty()) cache?.saveChats(JSONArray(saved.values))
+        }
         MaxLog.i("вход выполнен, чатов: " + chats.size)
         chatsChanged()
         resolveMissing(parsedChats.map { it.peerId }.filter { it != 0L }, live, generation, epoch)
@@ -1294,6 +1345,10 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
      * [anchorId] назад на [count] штук. Возвращает сообщения, новые сверху.
      */
     fun chatMedia(chatId: Long, anchorId: Long, count: Int, types: List<String> = listOf("PHOTO", "VIDEO"), onResult: (List<MaxMessage>, Throwable?) -> Unit) {
+        chatMediaPage(chatId, anchorId, count, types) { page, error -> onResult(page?.messages ?: emptyList(), error) }
+    }
+
+    fun chatMediaPage(chatId: Long, anchorId: Long, count: Int, types: List<String> = listOf("PHOTO", "VIDEO"), onResult: (MaxChatMediaPage?, Throwable?) -> Unit) {
         io {
             try {
                 val payload = JSONObject()
@@ -1310,9 +1365,30 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
                     }
                 }
                 out.sortByDescending { it.time }
-                onResult(out, null)
+                onResult(MaxChatMediaPage(out, answer.optInt("total", 0)), null)
             } catch (e: Throwable) {
                 MaxLog.e("chatMedia failed", e)
+                onResult(null, e)
+            }
+        }
+    }
+
+    /** Shared chats for a contact (opcode 198, same request contract as Komet). */
+    fun commonChats(userId: Long, onResult: (List<MaxCommonChat>, Throwable?) -> Unit) {
+        val epoch = accountEpoch
+        io {
+            try {
+                val payload = JSONObject().put("userIds", JSONArray(listOf(userId)))
+                val answer = JSONObject(requestOnce(OP_CHAT_SEARCH_COMMON_PARTICIPANTS, payload, epoch))
+                val chats = ArrayList<MaxCommonChat>()
+                answer.optJSONArray("commonChats")?.let { array ->
+                    for (i in 0 until array.length()) {
+                        MaxCommonChat.parse(array.optJSONObject(i) ?: continue)?.let(chats::add)
+                    }
+                }
+                onResult(chats, null)
+            } catch (e: Throwable) {
+                MaxLog.e("commonChats failed", e)
                 onResult(emptyList(), e)
             }
         }
@@ -1461,6 +1537,37 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
                 .put("messageId", message.id)
                 .put("mark", message.time)
             request(OP_CHAT_MARK, payload)
+        }
+    }
+
+    fun markUnread(chatId: Long, mark: Long, onResult: (Throwable?) -> Unit) {
+        val epoch = accountEpoch
+        call(onResult) {
+            require(mark > 0)
+            val payload = JSONObject().put("type", "SET_AS_UNREAD").put("chatId", chatId).put("mark", mark)
+            val count = JSONObject(requestOnce(OP_CHAT_MARK, payload, epoch)).optInt("unread", -1)
+            check(count >= 0) { "MAX не подтвердил отметку" }
+            synchronized(authAdmissionLock) {
+                check(accountEpoch == epoch && !authRetirementPending) { "Аккаунт изменился" }
+                chatById(chatId)?.let {
+                    it.unread = count
+                    it.readMarks[MaxStore.accountId] = mark - 1
+                }
+            }
+            chatsChanged()
+        }
+    }
+
+    fun loadChatReadMarks(chatId: Long, onResult: (Map<Long, Long>) -> Unit) {
+        val epoch = accountEpoch
+        val cached = chatById(chatId)?.readMarks?.toMap().orEmpty()
+        io {
+            val fresh = try {
+                val payload = JSONObject().put("chatIds", JSONArray().put(chatId))
+                MaxChat.parseList(JSONObject(requestOnce(OP_CHAT_INFO, payload, epoch)).optJSONArray("chats"))
+                    .firstOrNull { it.id == chatId }?.readMarks
+            } catch (_: Exception) { null }
+            if (accountEpoch == epoch && !authRetirementPending) onResult(fresh?.toMap() ?: cached)
         }
     }
 
@@ -2338,6 +2445,58 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
         }
     }
 
+    internal data class GlobalSearchHit(val chatId: Long, val message: MaxMessage)
+
+    internal fun approveWebSession(link: String, epoch: Long, onResult: (Boolean) -> Unit) {
+        scope.launch {
+            val success = try {
+                val approved = MaxWebQrLink.parse(link) ?: error("Invalid MAX web login link")
+                check(accountEpoch == epoch && !authRetirementPending)
+                ensureOnline()
+                val live = session ?: error("MAX session unavailable")
+                requestOnce(OP_PING, JSONObject().put("interactive", true), epoch, live)
+                requestOnce(OP_SESSIONS_INFO, JSONObject(), epoch, live)
+                kotlinx.coroutines.delay(300)
+                requestOnce(OP_AUTH_QR_APPROVE, JSONObject().put("qrLink", approved), epoch, live)
+                true
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                false
+            }
+            onResult(success)
+        }
+    }
+
+    internal fun resolveVisibleChat(chatId: Long, epoch: Long, onResult: (MaxChat?) -> Unit) {
+        io {
+            val chat = try {
+                val payload = JSONObject().put("chatIds", JSONArray().put(chatId))
+                MaxChat.parseList(JSONObject(requestOnce(OP_CHAT_INFO, payload, epoch)).optJSONArray("chats"))
+                    .firstOrNull { it.id == chatId }
+            } catch (_: Exception) { null }
+            val resolved = synchronized(authAdmissionLock) {
+                if (accountEpoch != epoch || authRetirementPending) null
+                else chat?.also { foreign[it.id] = it }
+            }
+            onResult(resolved)
+        }
+    }
+
+    internal suspend fun searchAllMessages(query: String, epoch: Long): List<GlobalSearchHit> =
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
+            val payload = JSONObject().put("query", query).put("count", 50)
+            val rows = JSONObject(requestOnce(OP_CHAT_SEARCH, payload, epoch)).optJSONArray("result")
+                ?: return@withContext emptyList()
+            (0 until rows.length()).mapNotNull { index ->
+                val row = rows.optJSONObject(index) ?: return@mapNotNull null
+                val chatId = row.optLong("chatId").takeIf { it != 0L } ?: return@mapNotNull null
+                val message = MaxMessage.parse(row.optJSONObject("message"))?.takeIf { it.id > 0L }
+                    ?: return@mapNotNull null
+                GlobalSearchHit(chatId, message)
+            }.distinctBy { it.chatId to it.message.id }.sortedByDescending { it.message.time }
+        }
+
     /** Поиск по сообщениям чата — опкод 73 `{chatId, query, count}`, ответ `result [{message}]`. */
     fun searchMessages(chatId: Long, query: String, onResult: (List<MaxMessage>?, Throwable?) -> Unit) {
         io {
@@ -2417,6 +2576,37 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
         // Invalidate old avatar URL before applying new profile
         val oldAvatarUrl = MaxContacts.get(MaxStore.accountId)?.avatarUrl
         applyProfile(answer, oldAvatarUrl)
+    }
+
+    /** Удалить выбранное фото профиля: опкод 43 `{photoId}`, ответ должен содержать профиль и контакт. */
+    fun removeProfilePhoto(photoId: Long, onResult: (Long?, Throwable?) -> Unit) {
+        if (photoId <= 0L) {
+            onResult(null, IllegalArgumentException("Некорректный идентификатор фото"))
+            return
+        }
+        val account = MaxStore.accountId
+        val epoch = accountEpoch
+        io {
+            try {
+                check(account > 0L && account == MaxStore.accountId && epoch == accountEpoch && !authRetirementPending) {
+                    "Аккаунт MAX изменился"
+                }
+                val oldAvatarUrl = MaxContacts.get(MaxStore.accountId)?.avatarUrl
+                val answer = JSONObject(requestOnce(OP_REMOVE_CONTACT_PHOTO, JSONObject().put("photoId", photoId), epoch))
+                check(account == MaxStore.accountId && epoch == accountEpoch && !authRetirementPending) {
+                    "Аккаунт MAX изменился"
+                }
+                val profile = answer.optJSONObject("profile")
+                    ?: throw IllegalStateException("Сервер не подтвердил удаление фото")
+                val contact = profile.optJSONObject("contact")
+                    ?: throw IllegalStateException("Сервер не подтвердил удаление фото")
+                applyProfile(answer, oldAvatarUrl)
+                onResult(contact.optLong("photoId", 0L).takeIf { it > 0L }, null)
+            } catch (e: Throwable) {
+                MaxLog.e("removeProfilePhoto failed", e)
+                onResult(null, e)
+            }
+        }
     }
 
     private fun applyProfile(answer: JSONObject, oldAvatarUrl: String? = null) {
@@ -2787,9 +2977,140 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
         }
     }
 
+    /** Komet FOLDERS_UPDATE: create or replace a folder; the server returns `{folder: ...}`. */
+    fun saveFolder(folder: MaxFolder?, title: String, include: Set<Long>, filters: Set<Int>, favorites: List<Long> = folder?.favorites.orEmpty(), onResult: (Throwable?) -> Unit) {
+        val id = folder?.id ?: java.util.UUID.randomUUID().toString()
+        val epoch = accountEpoch
+        val payload = JSONObject().put("id", id).put("title", title.trim())
+            .put("include", JSONArray().also { a -> include.forEach(a::put) })
+            .put("filters", JSONArray().also { a -> filters.forEach(a::put) })
+            .put("options", JSONArray().also { a -> folder?.options?.forEach(a::put) })
+            .put("favorites", JSONArray().also { a -> favorites.forEach(a::put) })
+        io {
+            try {
+                require(title.trim().isNotEmpty()) { "Folder title is required" }
+                require(title.trim().length <= 20) { "Folder title exceeds Komet's 20-character limit" }
+                val answer = JSONObject(requestOnce(OP_FOLDERS_UPDATE, payload, epoch))
+                val raw = answer.optJSONObject("folder") ?: throw IllegalStateException("FOLDERS_UPDATE: response has no folder")
+                val parsed = MaxFolder.parse(raw) ?: throw IllegalStateException("FOLDERS_UPDATE: invalid folder")
+                val applied = synchronized(authAdmissionLock) {
+                    if (accountEpoch != epoch || authRetirementPending || !authorized) false
+                    else {
+                        val updated = folders.toMutableList()
+                        val index = updated.indexOfFirst { it.id == parsed.id }
+                        if (index >= 0) updated[index] = parsed else updated.add(parsed)
+                        folders = updated.filterNot { it.isAllChats }
+                        true
+                    }
+                }
+                check(applied) { "MAX account changed before folder update was applied" }
+                chatsChanged()
+                onResult(null)
+            } catch (e: Throwable) { onResult(e) }
+        }
+    }
+
+    /** Komet stores folder-local pin membership and stable top order in `favorites` via FOLDERS_UPDATE; no separate folder-pin RPC is defined. */
+    fun setFolderFavorite(folderId: String, chatId: Long, pinned: Boolean, onResult: (Throwable?) -> Unit) {
+        val folder = folders.firstOrNull { it.id == folderId }
+        if (folder == null) { onResult(IllegalStateException("Folder no longer exists")); return }
+        val favorites = folder.favorites.toMutableList()
+        if (pinned) { if (chatId !in favorites) favorites.add(chatId) } else favorites.remove(chatId)
+        saveFolder(folder, folder.title, folder.include, folder.filters, favorites, onResult)
+    }
+
+    /** Komet FOLDERS_DELETE accepts a list of IDs. */
+    fun deleteFolder(folderId: String, onResult: (Throwable?) -> Unit) {
+        val epoch = accountEpoch
+        io {
+            try {
+                val answer = JSONObject(requestOnce(OP_FOLDERS_DELETE, JSONObject().put("folderIds", JSONArray().put(folderId)), epoch))
+                val serverFolders = answer.optJSONArray("folders")
+                val applied = synchronized(authAdmissionLock) {
+                    if (accountEpoch != epoch || authRetirementPending || !authorized) false
+                    else {
+                        folders = if (serverFolders != null) MaxFolder.parseList(serverFolders, answer.optJSONArray("foldersOrder")).filterNot { it.isAllChats }
+                            else folders.filterNot { it.id == folderId }
+                        true
+                    }
+                }
+                check(applied) { "MAX account changed before folder deletion was applied" }
+                chatsChanged()
+                onResult(null)
+            } catch (e: Throwable) { onResult(e) }
+        }
+    }
+
+    /** Komet FOLDERS_REORDER persists the complete ordered list of folder IDs. */
+    fun reorderFolders(order: List<String>, onResult: (Throwable?) -> Unit = {}) {
+        if (order.isEmpty()) return
+        val epoch = accountEpoch
+        io {
+            try {
+                val answer = JSONObject(requestOnce(OP_FOLDERS_REORDER,
+                    JSONObject().put("foldersOrder", JSONArray().also { a -> order.forEach(a::put) }), epoch))
+                val positions = order.withIndex().associate { it.value to it.index }
+                val serverFolders = answer.optJSONArray("folders")
+                val applied = synchronized(authAdmissionLock) {
+                    if (accountEpoch != epoch || authRetirementPending || !authorized) false
+                    else {
+                        folders = folders.sortedBy { positions[it.id] ?: Int.MAX_VALUE }
+                        serverFolders?.let { folders = MaxFolder.parseList(it, answer.optJSONArray("foldersOrder")).filterNot { f -> f.isAllChats } }
+                        true
+                    }
+                }
+                check(applied) { "MAX account changed before folder order was applied" }
+                chatsChanged()
+                onResult(null)
+            } catch (e: Throwable) { onResult(e) }
+        }
+    }
+
+    /** Komet FOLDERS_GET_BY_ID is used to refresh server-controlled folders before editing them. */
+    fun loadFolder(folderId: String, onResult: (MaxFolder?, Throwable?) -> Unit) {
+        val epoch = accountEpoch
+        io {
+            try {
+                val answer = JSONObject(requestOnce(OP_FOLDERS_GET_BY_ID, JSONObject().put("folderIds", JSONArray().put(folderId)), epoch))
+                val parsed = MaxFolder.parseList(answer.optJSONArray("folders"), answer.optJSONArray("foldersOrder")).firstOrNull()
+                if (parsed != null) synchronized(authAdmissionLock) {
+                    if (accountEpoch == epoch && !authRetirementPending && authorized && !parsed.isAllChats) {
+                        val updated = folders.toMutableList()
+                        val index = updated.indexOfFirst { it.id == parsed.id }
+                        if (index >= 0) updated[index] = parsed else updated.add(parsed)
+                        folders = updated
+                    }
+                }
+                chatsChanged()
+                onResult(parsed, null)
+            } catch (e: Throwable) { onResult(null, e) }
+        }
+    }
+
     // ---- истории ----
 
     private fun storiesChanged() = forEachListener { it.onStoriesChanged() }
+
+    private val storyCacheWorker = Executors.newSingleThreadExecutor()
+    private val pendingStoryMarks = HashSet<Triple<Long, MaxStoryOwner, Long>>()
+
+    private fun persistStories(epoch: Long) {
+        val namespace = synchronized(authAdmissionLock) {
+            if (!isWebAppAccountCurrent(epoch)) return
+            MaxAuthRuntime.namespace ?: return
+        }
+        storyCacheWorker.execute {
+            val rows = synchronized(authAdmissionLock) {
+                if (!isWebAppAccountCurrent(epoch) || MaxAuthRuntime.namespace != namespace) return@execute
+                Triple(MaxStoriesStore.previewRows(), MaxStoriesStore.peerRows(), MaxStoriesStore.progressRows())
+            }
+            MaxCache.capture(namespace)?.let {
+                it.saveStoryPreviews(rows.first)
+                it.savePeerStories(rows.second)
+                it.saveStoryProgress(rows.third)
+            }
+        }
+    }
 
     /** Лента колец (опкод 208 `{cursor: "", count}` -> `storiesPreviews`), как Komet loadFeed. */
     fun loadStories() {
@@ -2827,6 +3148,7 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
                 if (!applied) return@io
                 resolveMissing(list.filter { it.owner.type == 0 }.map { it.owner.id }, live, generation, epoch)
                 if (!isCurrentLogin(live, generation, epoch)) return@io
+                persistStories(epoch)
                 storiesChanged()
             } catch (e: Throwable) {
                 MaxLog.e("loadStories failed", e)
@@ -2836,11 +3158,11 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
 
     private fun applyPeerStories(raw: JSONArray?, live: Session? = null, generation: Long = physicalGeneration, epoch: Long = accountEpoch) {
         if (raw == null) return
-        val parsed = LinkedHashMap<Long, List<MaxStory>>()
+        val parsed = LinkedHashMap<MaxStoryOwner, List<MaxStory>>()
         for (i in 0 until raw.length()) {
             val peer = raw.optJSONObject(i) ?: continue
             val owner = MaxStoryOwner.parse(peer.optJSONObject("owner")) ?: continue
-            parsed[owner.id] = MaxStory.parseList(peer.optJSONArray("stories"))
+            parsed[owner] = MaxStory.parseList(peer.optJSONArray("stories")).filter { it.owner == owner }
         }
         synchronized(authAdmissionLock) {
             if (live != null && (authRetirementPending || !authorized || session !== live || physicalGeneration != generation || accountEpoch != epoch)) return
@@ -2849,73 +3171,169 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
     }
 
     /** Истории владельца целиком (опкод 210 `{owners: [{ownerId, type}]}` -> `peerStories`). */
-    fun storiesOf(owner: MaxStoryOwner, onResult: (List<MaxStory>?, Throwable?) -> Unit) {
+    fun storiesOf(owner: MaxStoryOwner, expectedEpoch: Long, onResult: (List<MaxStory>?, Throwable?) -> Unit) {
         io {
-            try {
-                val live = session ?: throw IllegalStateException("нет соединения с MAX")
-                val generation = physicalGeneration
-                val epoch = accountEpoch
-                if (!isCurrentLogin(live, generation, epoch)) throw IllegalStateException("Сессия входа устарела")
-                val answer = JSONObject(live.blocking.requestJson(OP_STORIES_GET_BY_OWNER, JSONObject().put("owners", JSONArray().put(owner.toJson())).toString()))
-                if (!isCurrentLogin(live, generation, epoch)) throw IllegalStateException("Сессия входа устарела")
-                applyPeerStories(answer.optJSONArray("peerStories"), live, generation, epoch)
-                if (!isCurrentLogin(live, generation, epoch)) throw IllegalStateException("Сессия входа устарела")
-                onResult(MaxStoriesStore.stories[owner.id] ?: emptyList(), null)
-            } catch (e: Throwable) {
-                MaxLog.e("storiesOf failed", e)
-                onResult(null, e)
+            val result = runCatching {
+                val live = checkNotNull(mediaSession(expectedEpoch))
+                try {
+                    val generation = physicalGeneration
+                    val payload = JSONObject().put("owners", JSONArray().put(owner.toJson()))
+                    val answer = JSONObject(mediaRequestOnce(OP_STORIES_GET_BY_OWNER, payload, expectedEpoch, live))
+                    val rows = answer.optJSONArray("peerStories") ?: error("MAX не вернул истории")
+                    synchronized(authAdmissionLock) {
+                        checkMediaSession(expectedEpoch, live)
+                        MaxStoriesStore.stories.remove(owner)
+                        applyPeerStories(rows, live, generation, expectedEpoch)
+                        MaxStoriesStore.stories[owner].orEmpty()
+                    }.also { persistStories(expectedEpoch) }
+                } finally { unpinSession(live) }
             }
+            onResult(result.getOrNull(), result.exceptionOrNull())
         }
     }
 
-    /** Отметка просмотра (опкод 214 `{owner, storyId}`); кольцо гаснет сразу. */
-    fun markStory(story: MaxStory) {
-        MaxStoriesStore.previews.firstOrNull { it.owner.id == story.owner.id }?.let {
-            if (it.read < it.total) it.read += 1
+    fun storyResumeIndex(owner: MaxStoryOwner, stories: List<MaxStory>): Int = MaxStoriesStore.resumeIndex(owner, stories)
+
+    fun saveStoryProgress(owner: MaxStoryOwner, storyId: Long?, expectedEpoch: Long) {
+        synchronized(authAdmissionLock) {
+            if (!isWebAppAccountCurrent(expectedEpoch)) return
+            MaxStoriesStore.setLastViewed(owner, storyId)
         }
-        storiesChanged()
-        io {
-            try {
-                request(OP_STORIES_MARK, JSONObject().put("owner", story.owner.toJson()).put("storyId", story.id))
-            } catch (e: Throwable) {
-                MaxLog.e("markStory failed", e)
-            }
-        }
+        persistStories(expectedEpoch)
     }
 
-    /**
-     * Своя история из фото: адрес — опкод 80 `{type: 1, count: 1}`, загрузка как у фото,
-     * публикация — опкод 215 `{stories: [{cid, settings: 1, media {_type: PHOTO, photoToken},
-     * expiration: сутки}]}`. Сверено с Komet (story_composer_screen.dart, publishPhoto).
-     */
-    fun publishPhotoStory(data: ByteArray, onResult: (Throwable?) -> Unit) {
+    /** Only confirmed and not already counted views move the local read count. */
+    fun markStory(story: MaxStory, expectedEpoch: Long) {
+        val key = Triple(expectedEpoch, story.owner, story.id)
+        synchronized(authAdmissionLock) {
+            if (!isWebAppAccountCurrent(expectedEpoch) || story.id == 0L ||
+                story.id in MaxStoriesStore.progress[story.owner]?.readIds.orEmpty()) return
+            val index = MaxStoriesStore.stories[story.owner]?.indexOfFirst { it.id == story.id } ?: -1
+            val read = MaxStoriesStore.previews.firstOrNull { it.owner == story.owner }?.read ?: 0
+            if (index in 0 until read || !pendingStoryMarks.add(key)) return
+        }
         io {
             try {
-                val urlAnswer = JSONObject(request(OP_PHOTO_UPLOAD, JSONObject().put("type", 1).put("count", 1)))
-                val url = urlAnswer.optString("url", "").ifEmpty { throw IllegalStateException("сервер не выдал адрес загрузки") }
-                val live = session ?: throw IllegalStateException("нет соединения с MAX")
-                val result = live.blocking.uploadPhoto(url, data, "story.jpg")
-                if (result.status != 200) throw IllegalStateException("фото не загрузилось: ${result.status}")
-                val token = photoToken(String(result.body, Charsets.UTF_8))
-                    ?: throw IllegalStateException("сервер не вернул токен фото")
-                val story = JSONObject()
-                    .put("cid", System.currentTimeMillis())
-                    .put("settings", 1)
-                    .put("media", JSONObject().put("_type", "PHOTO").put("photoToken", token))
-                    .put("expiration", 86_400_000L)
-                val answer = JSONObject(request(OP_STORIES_SEND, JSONObject().put("stories", JSONArray().put(story))))
-                MaxStoryPreview.parse(answer.optJSONObject("storiesPreview"))?.let { MaxStoriesStore.apply(it) }
-                val sent = MaxStory.parseList(answer.optJSONArray("stories"))
-                if (sent.isNotEmpty()) {
-                    val me = MaxStore.accountId
-                    MaxStoriesStore.stories[me] = (MaxStoriesStore.stories[me] ?: emptyList()) + sent
+                val payload = JSONObject().put("owner", story.owner.toJson()).put("storyId", story.id)
+                val reply = JSONObject(requestOnce(OP_STORIES_MARK, payload, expectedEpoch))
+                if (reply.has("error") && !reply.isNull("error")) return@io
+                val changed = synchronized(authAdmissionLock) {
+                    isWebAppAccountCurrent(expectedEpoch) && MaxStoriesStore.markRead(story.owner, story.id)
                 }
-                storiesChanged()
-                onResult(null)
-            } catch (e: Throwable) {
-                MaxLog.e("publishPhotoStory failed", e)
-                onResult(e)
+                if (changed) {
+                    persistStories(expectedEpoch)
+                    storiesChanged()
+                }
+            } catch (_: Exception) {
+                // A failed mark is eligible for another attempt on a later viewing.
+            } finally {
+                synchronized(authAdmissionLock) { pendingStoryMarks.remove(key) }
             }
+        }
+    }
+
+    internal fun publishStory(file: File, isVideo: Boolean, durationMs: Long, audience: Int,
+                              expectedEpoch: Long, attempt: MaxStoryPublishAttempt, onResult: (Throwable?) -> Unit) {
+        io {
+            val result = runCatching {
+                require(audience == 1 || audience == 2)
+                require(file.isFile && file.length() in 1..(if (isVideo) 200L else 32L) * 1024 * 1024)
+                check(!attempt.isCancelled) { "Публикация отменена" }
+                val live = checkNotNull(mediaSession(expectedEpoch))
+                try {
+                    fun checkUpload() {
+                        check(!attempt.isCancelled) { "Публикация отменена" }
+                        checkMediaSession(expectedEpoch, live)
+                    }
+                    checkUpload()
+                    val cid = System.currentTimeMillis()
+                    val payload = if (isVideo) {
+                        val address = JSONObject(mediaRequestOnce(OP_VIDEO_UPLOAD, MaxStoryProtocol.videoUpload(), expectedEpoch, live))
+                        val info = address.optJSONArray("info")?.optJSONObject(0) ?: error("MAX не выдал адрес загрузки")
+                        val body = uploadStoryVideo(info.optString("url"), file, ::checkUpload)
+                        val token = MaxStoryProtocol.videoToken(body, info.opt("token") as? String)
+                            ?: error("MAX не подтвердил загрузку видео")
+                        MaxStoryProtocol.publishVideo(cid, token, audience, durationMs)
+                    } else {
+                        val address = JSONObject(mediaRequestOnce(OP_PHOTO_UPLOAD, JSONObject().put("type", 1).put("count", 1), expectedEpoch, live))
+                        val url = address.optString("url").also { check(MaxWebAppProtocol.httpsOrigin(it) != null) { "MAX не выдал защищённый адрес загрузки" } }
+                        checkUpload()
+                        val response = live.blocking.uploadPhoto(url, file.readBytes(), "story.jpg")
+                        check(response.status == 200) { "Фото не загрузилось" }
+                        MaxStoryProtocol.publishPhoto(cid, photoToken(String(response.body, Charsets.UTF_8))
+                            ?: error("MAX не подтвердил загрузку фото"), audience)
+                    }
+                    val wire = payload.toString()
+                    synchronized(authAdmissionLock) {
+                        checkMediaSession(expectedEpoch, live)
+                        check(attempt.tryCommit()) { "Публикация отменена" }
+                    }
+                    val answer = JSONObject(live.blocking.requestJson(OP_STORIES_SEND, wire))
+                    val preview = MaxStoryPreview.parse(answer.optJSONObject("storiesPreview"))
+                    val sent = MaxStory.parseList(answer.optJSONArray("stories"))
+                    check(!answer.has("error") || answer.isNull("error")) { "MAX отклонил публикацию" }
+                    check(preview != null || sent.isNotEmpty()) { "MAX не подтвердил публикацию" }
+                    synchronized(authAdmissionLock) {
+                        checkMediaSession(expectedEpoch, live)
+                        preview?.let(MaxStoriesStore::apply)
+                        sent.groupBy { it.owner }.forEach { (owner, stories) ->
+                            MaxStoriesStore.stories[owner] = ((MaxStoriesStore.stories[owner] ?: emptyList()) + stories)
+                                .distinctBy { it.id }.sortedBy { it.time }
+                        }
+                    }
+                    persistStories(expectedEpoch)
+                    storiesChanged()
+                    loadStories()
+                } finally {
+                    unpinSession(live)
+                }
+            }
+            onResult(result.exceptionOrNull())
+        }
+    }
+
+    /** Story upload is a single fixed-length POST, not the chunked chat video endpoint. */
+    private fun uploadStoryVideo(url: String, file: File, checkUpload: () -> Unit): String {
+        check(MaxWebAppProtocol.httpsOrigin(url) != null) { "MAX не выдал защищённый адрес загрузки" }
+        val connection = URL(url).openConnection() as HttpURLConnection
+        try {
+            val size = file.length()
+            connection.instanceFollowRedirects = false
+            connection.requestMethod = "POST"
+            connection.connectTimeout = 30_000
+            connection.readTimeout = 120_000
+            connection.doOutput = true
+            connection.setRequestProperty("Content-Type", "application/octet-stream")
+            connection.setRequestProperty("Content-Disposition", "attachment; filename=${System.currentTimeMillis() and 0x7FFFFFFF}")
+            connection.setRequestProperty("Content-Range", "bytes 0-${size - 1}/$size")
+            connection.setRequestProperty("Connection", "close")
+            connection.setFixedLengthStreamingMode(size)
+            checkUpload()
+            connection.outputStream.use { out ->
+                file.inputStream().use { input ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        checkUpload()
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        out.write(buffer, 0, count)
+                    }
+                }
+            }
+            checkUpload()
+            check(connection.responseCode == 200) { "Видео не загрузилось" }
+            return connection.inputStream.reader(Charsets.UTF_8).use { reader ->
+                val answer = CharArray(64 * 1024)
+                var len = 0
+                while (len < answer.size) {
+                    val count = reader.read(answer, len, answer.size - len)
+                    if (count < 0) return@use String(answer, 0, len)
+                    len += count
+                }
+                error("Слишком большой ответ загрузки")
+            }
+        } finally {
+            connection.disconnect()
         }
     }
 
@@ -3118,6 +3536,23 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
                     MaxBotKeyboard.callbackPayload(chatId, messageId, callbackId, payload), epoch))
                 onResult(answer, null)
             } catch (e: Throwable) { onResult(null, e) }
+        }
+    }
+
+    internal fun isWebAppAccountCurrent(epoch: Long): Boolean =
+        accountEpoch == epoch && !authRetirementPending && MaxAuthRuntime.namespace != null
+
+    internal fun launchWebApp(chatId: Long, botId: Long, startParam: String?, onResult: (MaxWebAppLaunch?, Throwable?) -> Unit) {
+        val epoch = accountEpoch
+        io {
+            val result = runCatching {
+                check(isWebAppAccountCurrent(epoch)) { "Аккаунт MAX изменился" }
+                val answer = JSONObject(requestOnce(MaxWebAppProtocol.OPEN_APP,
+                    MaxWebAppProtocol.payload(chatId, botId, startParam), epoch))
+                check(isWebAppAccountCurrent(epoch)) { "Аккаунт MAX изменился" }
+                MaxWebAppProtocol.parseLaunch(answer, epoch)
+            }
+            onResult(result.getOrNull(), result.exceptionOrNull())
         }
     }
 
@@ -3904,8 +4339,12 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
                 }
                 PUSH_STORIES -> {
                     MaxStoryPreview.parse(body.optJSONObject("storiesPreview"))?.let {
-                        MaxStoriesStore.apply(it)
-                        resolveMissing(listOf(it.owner.id))
+                        synchronized(authAdmissionLock) {
+                            if (!isCurrentLogin(live, generation, epoch)) return
+                            MaxStoriesStore.apply(it)
+                        }
+                        if (it.owner.type == 0) resolveMissing(listOf(it.owner.id), live, generation, epoch)
+                        persistStories(epoch)
                         storiesChanged()
                     }
                 }

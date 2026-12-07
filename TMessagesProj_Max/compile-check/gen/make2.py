@@ -103,6 +103,7 @@ write("androidx.core.content","FileProvider",
 
 write("androidx.recyclerview.widget","RecyclerView",
 """public class RecyclerView extends ViewGroup {
+    public static final int NO_POSITION = -1;
     public RecyclerView(Context context) { super(context); }
     protected void onLayout(boolean changed, int l, int t, int r, int b) {}
     public void setLayoutManager(LayoutManager layout) {}
@@ -161,7 +162,11 @@ write("androidx.recyclerview.widget","LinearLayoutManager",
     public void setReverseLayout(boolean reverseLayout) {}
     public int findFirstVisibleItemPosition() { return 0; }
     public int findLastVisibleItemPosition() { return 0; }
+    public View findViewByPosition(int position) { return null; }
+    public android.os.Parcelable onSaveInstanceState() { return null; }
+    public void onRestoreInstanceState(android.os.Parcelable state) {}
     public void scrollToPositionWithOffset(int position, int offset) {}
+    public void scrollToPosition(int position) {}
 }""", ANDROID)
 
 write("org.telegram.ui.Components","RecyclerListView",
