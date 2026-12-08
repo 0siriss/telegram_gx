@@ -42,6 +42,7 @@ internal object MaxCalls : MaxClient.Listener {
         val participants: List<Long> = emptyList(),
         val participantExternalIds: Map<Long, Long> = emptyMap(),
         val videoSlots: List<RemoteVideoSlot> = emptyList(),
+        val videoReady: Boolean = false,
         val organizer: Boolean = false,
         val creator: Boolean = false,
         val joinLink: String? = null,
@@ -440,12 +441,13 @@ internal object MaxCalls : MaxClient.Listener {
                 update(session) {
                     val slot = RemoteVideoSlot(mid, trackId)
                     val slots = it.videoSlots.filterNot { previous -> previous.mid == mid } + slot
-                    it.copy(video = true, videoSlots = slots.takeLast(if (it.conference) MaxCallSfuLayout.MAX_SLOTS else 1))
+                    it.copy(videoSlots = slots.takeLast(if (it.conference) MaxCallSfuLayout.MAX_SLOTS else 1))
                 }
             }
             override fun onRemoteVideoTrackRemoved(mid: String?) = dispatch {
                 update(session) { it.copy(videoSlots = it.videoSlots.filterNot { slot -> slot.mid == mid }) }
             }
+            override fun onVideoReady() = dispatch { update(session) { it.copy(videoReady = true) } }
             override fun onRenegotiationNeeded() = dispatch {
                 if (session.sfu) send(session) { it.sendCommand("request-realloc", JSONObject()) }
                 else session.media?.createOffer()
@@ -459,7 +461,8 @@ internal object MaxCalls : MaxClient.Listener {
             if (usable.isEmpty()) null else MaxCallMedia.IceServer(usable,
                 item.username.orEmpty(), item.credential.orEmpty())
         }
-        val media = MaxCallMedia(context, servers, true, listener, cameraInitiallyEnabled = snapshot.camera)
+        val media = MaxCallMedia(context, servers, snapshot.video || snapshot.camera || session.sfu, listener,
+            cameraInitiallyEnabled = snapshot.camera)
         if (!valid(session)) { media.close(); return }
         session.media = media
         media.setMicrophoneEnabled(snapshot.microphone)
@@ -495,7 +498,7 @@ internal object MaxCalls : MaxClient.Listener {
         session.initialConnection = false
         session.sfuSession = null
         session.layoutRequest?.cancel()
-        update(session) { it.copy(screenSharing = false, videoSlots = emptyList()) }
+        update(session) { it.copy(screenSharing = false, videoSlots = emptyList(), videoReady = false) }
     }
 
     private fun allocateConsumer(session: Session) {
@@ -650,7 +653,7 @@ internal object MaxCalls : MaxClient.Listener {
         val enabled = state.value?.camera != true
         if (enabled && !permission(Manifest.permission.CAMERA)) return
         session.media?.setCameraEnabled(enabled)
-        update(session) { it.copy(camera = enabled, video = it.video || enabled) }
+        update(session) { it.copy(camera = enabled) }
         publishMedia(session)
     }
 
@@ -684,7 +687,7 @@ internal object MaxCalls : MaxClient.Listener {
                     }
                 }
             }
-            update(session) { it.copy(screenSharing = true, video = true) }
+            update(session) { it.copy(screenSharing = true) }
             publishMedia(session)
             if (session.sfu) send(session) { it.sendCommand("request-realloc", JSONObject()) }
         }
@@ -714,6 +717,11 @@ internal object MaxCalls : MaxClient.Listener {
         if (active !== session) return
         session.endingReason = reason
         val canSignal = session.epoch == MaxClient.accountEpoch && MaxClient.isLoggedIn
+        // Transfer ownership before cancellation: the connection job must not close
+        // this socket before the terminal command has been sent.
+        val socket = session.signaling
+        val config = session.config
+        session.signaling = null
         active = null
         session.timeout?.cancel()
         session.ownerWatch?.cancel()
@@ -724,9 +732,6 @@ internal object MaxCalls : MaxClient.Listener {
         session.media = null
         MaxCallNotifications.stop(session.id)
         runCatching { MaxCallForegroundService.stop(context, session.id) }
-        val socket = session.signaling
-        val config = session.config
-        session.signaling = null
         scope.launch {
             try {
                 if (reason != null && canSignal && session.epoch == MaxClient.accountEpoch) {

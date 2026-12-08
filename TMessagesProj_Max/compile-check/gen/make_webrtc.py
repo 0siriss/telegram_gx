@@ -238,6 +238,7 @@ public class PeerConnection {
     public void setRemoteDescription(SdpObserver observer, SessionDescription description) { }
     public boolean addIceCandidate(IceCandidate candidate) { return true; }
     public void restartIce() { }
+    public SignalingState signalingState() { return SignalingState.STABLE; }
     public DataChannel createDataChannel(String label, DataChannel.Init init) { return null; }
     public Object addTrack(MediaStreamTrack track, java.util.List<String> streamIds) { return null; }
     public void close() { }

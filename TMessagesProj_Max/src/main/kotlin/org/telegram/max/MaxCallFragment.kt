@@ -162,7 +162,7 @@ class MaxCallFragment(private val callId: String, private val autoAccept: Boolea
                     addControl("Поделиться ссылкой", null) { shareJoinLink(link) }
                 }
             }
-            if (snapshot.video) {
+            if (snapshot.video || snapshot.camera || snapshot.screenSharing || snapshot.videoSlots.isNotEmpty()) {
                 if (snapshot.participants.isNotEmpty()) {
                     addControl("Участники · ${snapshot.participants.size}", null) {
                         showParticipantsDialog(snapshot)
@@ -180,7 +180,8 @@ class MaxCallFragment(private val callId: String, private val autoAccept: Boolea
     }
 
     private fun showVideo(snapshot: MaxCalls.Snapshot) {
-        if (!::videoBox.isInitialized || !snapshot.video || snapshot.phase == MaxCalls.Phase.RINGING) {
+        val hasVideo = snapshot.video || snapshot.camera || snapshot.screenSharing || snapshot.videoSlots.isNotEmpty()
+        if (!::videoBox.isInitialized || !hasVideo || snapshot.phase == MaxCalls.Phase.RINGING) {
             releaseRenderers()
             return
         }
@@ -197,6 +198,7 @@ class MaxCallFragment(private val callId: String, private val autoAccept: Boolea
             }
             localRenderer = local
             renderersMedia = media
+            renderedVideoMids = null
             media.attachLocalRenderer(local)
         }
 

@@ -55,6 +55,7 @@ class MaxCallMedia(
         fun onRemoteVideoTrackRemoved(mid: String?) {}
         fun onRemoteDataChannel(label: String, channel: org.webrtc.DataChannel) {}
         fun onRenegotiationNeeded() {}
+        fun onVideoReady() {}
         fun onFailure(error: String)
     }
 
@@ -64,7 +65,7 @@ class MaxCallMedia(
     }
     private val main = Handler(Looper.getMainLooper())
     private val closed = AtomicBoolean(false)
-    private var egl: EglBase? = null
+    @Volatile private var egl: EglBase? = null
     private var peer: PeerConnection? = null
     private var audioSource: AudioSource? = null
     private var audioTrack: AudioTrack? = null
@@ -94,6 +95,12 @@ class MaxCallMedia(
     @Volatile private var localSdp: String? = null
     @Volatile private var iceComplete = false
     private val dataChannels = linkedMapOf<String, org.webrtc.DataChannel>()
+    // SDP operations (including asynchronous completion) belong to the media executor.
+    private val negotiations = java.util.ArrayDeque<() -> Unit>()
+    private var negotiating = false
+    private var negotiationFailed = false
+    private var lastRemoteOffer: String? = null
+    private var lastRemoteAnswer: String? = null
 
     init {
         executor.execute {
@@ -110,22 +117,47 @@ class MaxCallMedia(
     }
 
     /** Create and install local offer before forwarding it to the remote peer. */
-    fun createOffer() = executor.execute {
-        val connection = peer ?: return@execute fail(IllegalStateException("Call media is unavailable"))
-        connection.createOffer(createSdpObserver { description -> setLocalAndPublish(connection, description) }, MediaConstraints())
+    fun createOffer() = negotiate {
+        val connection = peer ?: return@negotiate negotiationDone()
+        if (connection.signalingState() != PeerConnection.SignalingState.STABLE) return@negotiate negotiationDone()
+        connection.createOffer(negotiationObserver { description ->
+            connection.setLocalDescription(negotiationObserver {
+                publishDescription(connection, description)
+                negotiationDone()
+            }, description)
+        }, MediaConstraints())
     }
 
     /** Install a remote offer, then create and install the answer. */
-    fun createAnswer(remoteSdp: String) = executor.execute {
-        val connection = peer ?: return@execute fail(IllegalStateException("Call media is unavailable"))
-        setRemote(connection, SessionDescription(SessionDescription.Type.OFFER, remoteSdp)) {
-            connection.createAnswer(createSdpObserver { description -> setLocalAndPublish(connection, description) }, MediaConstraints())
+    fun createAnswer(remoteSdp: String) = negotiate {
+        val connection = peer ?: return@negotiate negotiationDone()
+        if (remoteSdp == lastRemoteOffer) return@negotiate negotiationDone()
+        val accept = {
+            setRemote(connection, SessionDescription(SessionDescription.Type.OFFER, remoteSdp)) {
+                lastRemoteOffer = remoteSdp
+                connection.createAnswer(negotiationObserver { description ->
+                    connection.setLocalDescription(negotiationObserver {
+                        publishDescription(connection, description)
+                        negotiationDone()
+                    }, description)
+                }, MediaConstraints())
+            }
+        }
+        when (connection.signalingState()) {
+            PeerConnection.SignalingState.STABLE -> accept()
+            else -> negotiationDone() // Colliding offer in a non-STABLE state; not necessarily stale.
         }
     }
 
-    fun setRemoteAnswer(sdp: String) = executor.execute {
-        val connection = peer ?: return@execute fail(IllegalStateException("Call media is unavailable"))
-        setRemote(connection, SessionDescription(SessionDescription.Type.ANSWER, sdp)) { }
+    fun setRemoteAnswer(sdp: String) = negotiate {
+        val connection = peer ?: return@negotiate negotiationDone()
+        if (sdp == lastRemoteAnswer || connection.signalingState() != PeerConnection.SignalingState.HAVE_LOCAL_OFFER) {
+            return@negotiate negotiationDone()
+        }
+        setRemote(connection, SessionDescription(SessionDescription.Type.ANSWER, sdp)) {
+            lastRemoteAnswer = sdp
+            negotiationDone()
+        }
     }
 
     fun addRemoteCandidate(mid: String?, lineIndex: Int, candidate: String) = executor.execute {
@@ -171,20 +203,30 @@ class MaxCallMedia(
         audioTrack?.setEnabled(enabled)
     }
 
-    fun setCameraEnabled(enabled: Boolean) = executor.execute {
-        if (enabled && appContext.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-            fail(SecurityException("Camera permission is required"))
-            return@execute
-        }
-        cameraEnabled = enabled
-        if (screenCapturer != null) return@execute
-        videoTrack?.setEnabled(enabled)
-        if (enabled) {
-            if (cameraCapturer == null && videoSource != null) initializeCamera()
-            else if (!cameraCapturing) startCamera()
-        } else if (cameraCapturing) {
-            try { cameraCapturer?.stopCapture() } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
-            cameraCapturing = false
+    fun setCameraEnabled(enabled: Boolean) = submit {
+        try {
+            if (enabled && appContext.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                fail(SecurityException("Camera permission is required"))
+                return@submit
+            }
+            cameraEnabled = enabled
+            if (screenCapturer != null) return@submit
+            if (enabled && videoTrack == null) {
+                ensureEgl()
+                createVideoTrack(checkNotNull(factory) { "Call media is unavailable" })
+            }
+            videoTrack?.setEnabled(enabled)
+            if (enabled) {
+                if (cameraCapturer == null && videoSource != null) initializeCamera()
+                else if (!cameraCapturing) startCamera()
+            } else if (cameraCapturing) {
+                try { cameraCapturer?.stopCapture() } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+                cameraCapturing = false
+            }
+        } catch (error: Exception) {
+            cameraEnabled = false
+            videoTrack?.setEnabled(false)
+            fail(error)
         }
     }
 
@@ -234,7 +276,7 @@ class MaxCallMedia(
                 resultData.extras?.isEmpty == false) { "MediaProjection consent result is empty" }
             val activePeer = checkNotNull(peer) { "Call media is unavailable" }
             val rtcFactory = factory ?: Factory.instance(appContext).also { factory = it }
-            if (egl == null) egl = EglBase.create(Factory.eglContext(appContext), EglBase.CONFIG_PLAIN)
+            ensureEgl()
             if (videoSource == null) videoSource = rtcFactory.createVideoSource(false)
             if (videoTrack == null) {
                 videoTrack = rtcFactory.createVideoTrack("max-video", videoSource).also {
@@ -335,7 +377,7 @@ class MaxCallMedia(
         check(!closed.get())
         val factory = Factory.instance(appContext)
         this.factory = factory
-        if (videoEnabled) egl = EglBase.create(Factory.eglContext(appContext), EglBase.CONFIG_PLAIN)
+        if (videoEnabled) ensureEgl()
         val ice = servers.flatMap { server -> server.urls.map { url ->
             val builder = PeerConnection.IceServer.builder(url)
             if (server.username.isNotEmpty()) builder.setUsername(server.username)
@@ -373,7 +415,13 @@ class MaxCallMedia(
                 post { listener.onRemoteDataChannel(channel.label(), channel) }
             }
             override fun onRenegotiationNeeded() {
-                post { listener.onRenegotiationNeeded() }
+                submit {
+                    // Initial tracks/channels are covered by the explicit initial offer/answer.
+                    if (!negotiating && localSdp != null && remoteDescriptionSet &&
+                        peer?.signalingState() == PeerConnection.SignalingState.STABLE) {
+                        post { listener.onRenegotiationNeeded() }
+                    }
+                }
             }
             override fun onAddTrack(receiver: RtpReceiver, mediaStreams: Array<org.webrtc.MediaStream>) = Unit
             override fun onTrack(transceiver: org.webrtc.RtpTransceiver) {
@@ -381,6 +429,10 @@ class MaxCallMedia(
                 val mid = transceiver.mid
                 val trackId = track.id()
                 submit {
+                    try { ensureEgl() } catch (error: Exception) {
+                        fail(error)
+                        return@submit
+                    }
                     remoteVideoTracks[mid]?.let { previous ->
                         if (previous.id() == trackId) return@submit
                         remoteRenderers[mid]?.let(previous::removeSink)
@@ -425,8 +477,16 @@ class MaxCallMedia(
         videoTrack = factory.createVideoTrack("max-video", videoSource).apply {
             setEnabled(cameraEnabled)
             peer?.addTrack(this, listOf("max"))
+            localRenderer?.let(::addSink)
         }
         if (cameraEnabled) initializeCamera()
+    }
+
+    private fun ensureEgl() {
+        if (egl == null) {
+            egl = EglBase.create(Factory.eglContext(appContext), EglBase.CONFIG_PLAIN)
+            post { listener.onVideoReady() }
+        }
     }
 
     private fun initializeCamera() {
@@ -450,7 +510,11 @@ class MaxCallMedia(
             camera.startCapture(VIDEO_WIDTH, VIDEO_HEIGHT, VIDEO_FPS)
             cameraCapturing = true
         }
-        catch (error: Exception) { fail(error) }
+        catch (error: Exception) {
+            cameraEnabled = false
+            videoTrack?.setEnabled(false)
+            fail(error)
+        }
     }
 
     private fun stopScreenCaptureInternal() {
@@ -485,16 +549,8 @@ class MaxCallMedia(
         return width to height
     }
 
-    private fun setLocalAndPublish(connection: PeerConnection, description: SessionDescription) {
-        connection.setLocalDescription(createSdpObserver {
-            val actual = connection.localDescription ?: description
-            localSdp = actual.description
-            post { listener.onLocalDescription(actual.type.canonicalForm(), actual.description) }
-        }, description)
-    }
-
     private fun setRemote(connection: PeerConnection, description: SessionDescription, onSuccess: () -> Unit) {
-        connection.setRemoteDescription(createSdpObserver {
+        connection.setRemoteDescription(negotiationObserver {
             remoteDescriptionSet = true
             val waiting = pendingCandidates.toList()
             pendingCandidates.clear()
@@ -503,11 +559,42 @@ class MaxCallMedia(
         }, description)
     }
 
-    private fun createSdpObserver(onSuccess: (SessionDescription) -> Unit): SdpObserver = object : SdpObserver {
-        override fun onCreateSuccess(description: SessionDescription) = onSuccess(description)
-        override fun onSetSuccess() = onSuccess(SessionDescription(SessionDescription.Type.OFFER, ""))
-        override fun onCreateFailure(error: String) = fail(IllegalStateException(error))
-        override fun onSetFailure(error: String) = fail(IllegalStateException(error))
+    private fun negotiate(action: () -> Unit) = submit {
+        if (negotiationFailed) return@submit
+        negotiations.addLast(action)
+        if (!negotiating) runNextNegotiation()
+    }
+
+    private fun runNextNegotiation() {
+        if (closed.get() || negotiationFailed) return
+        val next = negotiations.pollFirst() ?: return
+        negotiating = true
+        next()
+    }
+
+    private fun negotiationDone() {
+        negotiating = false
+        runNextNegotiation()
+    }
+
+    private fun negotiationObserver(onSuccess: (SessionDescription) -> Unit): SdpObserver = object : SdpObserver {
+        override fun onCreateSuccess(description: SessionDescription) { submit { onSuccess(description) } }
+        override fun onSetSuccess() { submit { onSuccess(SessionDescription(SessionDescription.Type.OFFER, "")) } }
+        override fun onCreateFailure(error: String) { submit { negotiationFailure(error) } }
+        override fun onSetFailure(error: String) { submit { negotiationFailure(error) } }
+    }
+
+    private fun negotiationFailure(error: String) {
+        negotiationFailed = true
+        negotiations.clear()
+        negotiating = false
+        fail(IllegalStateException(error))
+    }
+
+    private fun publishDescription(connection: PeerConnection, description: SessionDescription) {
+        val actual = connection.localDescription ?: description
+        localSdp = actual.description
+        post { listener.onLocalDescription(actual.type.canonicalForm(), actual.description) }
     }
 
     private fun checkPermission(permission: String, error: String) {
