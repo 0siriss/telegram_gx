@@ -1012,7 +1012,7 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
 
     private fun clearLoggedOutState(namespace: String?) {
         if (!namespace.isNullOrBlank()) MaxCache.retire(namespace)
-        MaxImages.clearDisk()
+        MaxImages.clearDisk(namespace)
         synchronized(authAdmissionLock) {
             accountEpoch++
             authorized = false
@@ -3501,6 +3501,44 @@ private const val PUSH_TRANSCRIPTION_RESULT = 293
                 }
                 onResult(messages, null)
             } catch (e: Throwable) { onResult(null, e) }
+        }
+    }
+
+    internal class ComplaintTicket internal constructor(
+        internal val target: MaxComplaint.Target,
+        internal val epoch: Long,
+        internal val live: Session,
+        internal val reasons: Set<Int>,
+        internal val used: java.util.concurrent.atomic.AtomicBoolean = java.util.concurrent.atomic.AtomicBoolean(false)
+    )
+
+    internal fun complaintReasons(target: MaxComplaint.Target, callback: (ComplaintTicket?, List<MaxComplaint.Reason>) -> Unit) {
+        val epoch = accountEpoch
+        val live = synchronized(authAdmissionLock) { session?.takeIf { authorized && !authRetirementPending } }
+        io {
+            val result = try {
+                check(live != null)
+                val answer = JSONObject(requestOnce(162, JSONObject().put("complainSync", 0), epoch, live))
+                check(!answer.has("error"))
+                val reasons = MaxComplaint.reasons(answer, target.type)
+                ComplaintTicket(target, epoch, live, reasons.map { it.id }.toSet()) to reasons
+            } catch (_: Throwable) { null to emptyList<MaxComplaint.Reason>() }
+            callback(result.first, result.second)
+        }
+    }
+
+    internal fun isComplaintCurrent(ticket: ComplaintTicket): Boolean = synchronized(authAdmissionLock) {
+        accountEpoch == ticket.epoch && session === ticket.live && authorized && !authRetirementPending
+    }
+
+    internal fun sendComplaint(ticket: ComplaintTicket, reason: Int, callback: (Boolean) -> Unit) {
+        if (reason !in ticket.reasons || !ticket.used.compareAndSet(false, true)) { callback(false); return }
+        io {
+            val success = try {
+                val answer = JSONObject(requestOnce(161, ticket.target.payload(reason), ticket.epoch, ticket.live))
+                !answer.has("error") && answer.opt("success") == true
+            } catch (_: Throwable) { false }
+            callback(success)
         }
     }
 

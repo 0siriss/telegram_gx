@@ -54,6 +54,10 @@ class MaxAccountFragment : BaseFragment(), MaxClient.Listener {
     private var logoutBusy = false
     private var logoutOperation = 0
     private val accountId = MaxStore.accountId
+    private val storageOwner = MaxAuthRuntime.namespace
+    private var storageBytes: Long? = null
+    private var storagePending = false
+    private var storageClearing = false
     private var profilePhotoId: Long? = null
 
     override fun createView(context: Context): View {
@@ -82,6 +86,7 @@ class MaxAccountFragment : BaseFragment(), MaxClient.Listener {
             }
         })
         fragmentView = listView
+        refreshStorage()
         rebuild()
         load()
         return listView
@@ -334,6 +339,32 @@ class MaxAccountFragment : BaseFragment(), MaxClient.Listener {
         } }
     }
 
+    private fun refreshStorage(clear: Boolean = false) {
+        val owner = storageOwner ?: return
+        if (storagePending || destroyed || owner != MaxAuthRuntime.namespace) return
+        storagePending = true
+        storageClearing = clear
+        rebuild()
+        MaxImages.inspectStorage(owner, clear) { size ->
+            if (!destroyed && owner == MaxAuthRuntime.namespace) {
+                storageBytes = size
+                storagePending = false
+                storageClearing = false
+                if (clear) toast(if (size == null) "Не удалось полностью очистить кеш" else "Кеш изображений очищен")
+                rebuild()
+            }
+        }
+    }
+
+    private fun confirmClearImages() {
+        val context = parentActivity ?: return
+        if (storagePending || storageOwner != MaxAuthRuntime.namespace) return
+        showDialog(AlertDialog.Builder(context).setTitle("Очистить кеш изображений?")
+            .setMessage("Аватары, фотографии и миниатюры этого аккаунта будут загружаться заново при просмотре. Переписка, неотправленные сообщения и файлы в «Загрузках» останутся на месте.")
+            .setPositiveButton("Очистить") { _, _ -> refreshStorage(true) }
+            .setNegativeButton("Отмена", null).create())
+    }
+
     private fun rebuild() {
         if (destroyed || MaxStore.accountId != accountId || !::listView.isInitialized) return
         rows.clear()
@@ -352,6 +383,22 @@ class MaxAccountFragment : BaseFragment(), MaxClient.Listener {
         rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_block, "Облачный пароль") { openPassword() })
         rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_retry, "Обновить данные аккаунта") { load(); rebuild() })
         rows.add(Row.Shadow)
+
+        if (storageOwner != null && storageOwner == MaxAuthRuntime.namespace) {
+            rows.add(Row.Section("Память устройства"))
+            val amount = storageBytes
+            val label = when {
+                storageClearing -> "Очищаем…"
+                storagePending -> "Считаем…"
+                amount == null -> "Проверить ещё раз"
+                amount == 0L -> "0 Б"
+                else -> android.text.format.Formatter.formatShortFileSize(listView.context, amount)
+            }
+            rows.add(Row.Info(label, "Кеш изображений MAX") { refreshStorage() })
+            if (!storagePending && amount != null && amount > 0) rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_delete, "Очистить кеш изображений") { confirmClearImages() })
+            rows.add(Row.Note("Только аватары, фото и миниатюры, сохранённые для этого аккаунта с момента обновления. Очистка не затрагивает чаты и файлы в «Загрузках»."))
+            rows.add(Row.Shadow)
+        }
 
         rows.add(Row.Section("Активные сеансы"))
         rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_link, "Вход в MAX Web по ссылке из QR") { askWebLoginLink() })

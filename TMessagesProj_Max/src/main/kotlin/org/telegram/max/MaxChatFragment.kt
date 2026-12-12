@@ -2674,6 +2674,9 @@ class MaxChatFragment(
                 }
             }
             .addIf(sent && chat.isGroup, org.telegram.messenger.R.drawable.msg_markread, "Кто прочитал") { showReaders(message) }
+            .addIf(sent && message.id > 0 && !chat.isSaved, org.telegram.messenger.R.drawable.msg_block, "Пожаловаться") {
+                MaxComplaint.show(this, MaxComplaint.Target(if (chat.isChannel) 5 else if (chat.isGroup) 4 else 3, message.id, chatId))
+            }
             .addIf(message.text.isNotEmpty() && "MESSAGE_COPY_NOT_ALLOWED" !in chat.options, org.telegram.messenger.R.drawable.msg_copy, "Копировать") {
                 AndroidUtilities.addToClipboard(message.text)
                 toast("Текст скопирован")

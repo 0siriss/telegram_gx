@@ -668,6 +668,9 @@ class MaxProfileFragment(private val chatId: Long, private val userId: Long) :
             }
             if (userId != MaxStore.accountId) {
                 val inBook = MaxClient.contacts.any { it.id == userId }
+                rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_block, "Пожаловаться", red = true) {
+                    MaxComplaint.show(this, MaxComplaint.Target(6, userId))
+                })
                 rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_edit, if (inBook) "Изменить контакт" else "Добавить в контакты") { editContact(inBook) })
                 if (inBook) rows.add(Row.Action(org.telegram.messenger.R.drawable.msg_delete, "Удалить контакт", red = true) {
                     MaxClient.updateContact(userId, "REMOVE") { e -> AndroidUtilities.runOnUIThread { if (e != null) toast("Не получилось: " + MaxLog.describe(e)) else rebuild() } }
