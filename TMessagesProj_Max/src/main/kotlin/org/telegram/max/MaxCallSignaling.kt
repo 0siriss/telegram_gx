@@ -213,14 +213,14 @@ class MaxCallSignaling private constructor(
         return command(command) { call.sendCommand(command, extra.toString()) }
     }
 
-    suspend fun transmitSdp(participantId: Long, type: String, sdp: String): JSONObject {
+    suspend fun transmitSdp(participantId: Long, type: String, sdp: String, deviceIdx: Int = 0): JSONObject {
         require(participantId > 0 && type in setOf("offer", "answer") && sdp.isNotBlank())
         return sendCommand(
             "transmit-data",
             JSONObject()
                 .put("participantId", participantId)
                 .put("participantType", "USER")
-                .put("deviceIdx", 0)
+                .put("deviceIdx", deviceIdx)
                 .put("data", JSONObject().put("sdp", JSONObject().put("type", type).put("sdp", sdp)))
                 .put("capabilities", DEFAULT_CAPABILITIES),
         )
@@ -231,6 +231,7 @@ class MaxCallSignaling private constructor(
         candidate: String,
         sdpMid: String,
         sdpMlineIndex: Long,
+        deviceIdx: Int = 0,
     ): JSONObject {
         require(participantId > 0 && candidate.isNotBlank() && sdpMlineIndex >= 0)
         return sendCommand(
@@ -238,7 +239,7 @@ class MaxCallSignaling private constructor(
             JSONObject()
                 .put("participantId", participantId)
                 .put("participantType", "USER")
-                .put("deviceIdx", 0)
+                .put("deviceIdx", deviceIdx)
                 .put(
                     "data",
                     JSONObject().put(

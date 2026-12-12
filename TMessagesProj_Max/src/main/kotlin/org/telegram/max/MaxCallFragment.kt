@@ -5,12 +5,14 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
-import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.view.Gravity
 import android.widget.FrameLayout
 import android.widget.GridLayout
-import android.widget.HorizontalScrollView
+import android.view.View
+import android.widget.Chronometer
+import android.os.SystemClock
+import android.util.TypedValue
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.media.projection.MediaProjectionManager
@@ -23,7 +25,12 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import org.telegram.messenger.AndroidUtilities
 import org.telegram.ui.ActionBar.BaseFragment
-import org.telegram.ui.ActionBar.Theme
+import org.telegram.messenger.R
+import org.telegram.ui.Components.BackupImageView
+import org.telegram.ui.Components.voip.AcceptDeclineView
+import org.telegram.ui.Components.voip.VoIpGradientLayout
+import org.telegram.ui.Components.voip.VoIPBackgroundProvider
+import org.telegram.ui.Components.voip.VoIPToggleButton
 import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
 
@@ -32,7 +39,15 @@ class MaxCallFragment(private val callId: String, private val autoAccept: Boolea
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var destroyed = false
     private var current: MaxCalls.Snapshot? = null
-    private lateinit var root: LinearLayout
+    private lateinit var root: FrameLayout
+    private lateinit var backdrop: VoIpGradientLayout
+    private lateinit var avatar: BackupImageView
+    private lateinit var timer: Chronometer
+    private lateinit var incoming: AcceptDeclineView
+    private lateinit var more: TextView
+    private var startedAt = 0L
+    private var avatarKey: Triple<Long, String, String?>? = null
+    private val buttons = mutableListOf<VoIPToggleButton>()
     private lateinit var title: TextView
     private lateinit var status: TextView
     private lateinit var detail: TextView
@@ -53,45 +68,62 @@ class MaxCallFragment(private val callId: String, private val autoAccept: Boolea
 
     override fun createView(context: Context): android.view.View {
         actionBar.setAddToContainer(false)
-        root = LinearLayout(context).apply {
+        root = FrameLayout(context)
+        backdrop = VoIpGradientLayout(context, false, VoIPBackgroundProvider())
+        root.addView(backdrop, FrameLayout.LayoutParams(-1, -1))
+        val column = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setPadding(dp(24), dp(28), dp(24), dp(24))
-            setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite))
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(0, dp(8), 0, dp(8))
         }
-        title = TextView(context).apply {
-            gravity = Gravity.CENTER
-            setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText))
-            textSize = 25f
-            maxLines = 2
+        root.addView(column, FrameLayout.LayoutParams(-1, -1))
+        if (Build.VERSION.SDK_INT >= 21) root.setOnApplyWindowInsetsListener { _, insets ->
+            column.setPadding(insets.systemWindowInsetLeft, dp(8) + insets.systemWindowInsetTop,
+                insets.systemWindowInsetRight, dp(8) + insets.systemWindowInsetBottom)
+            insets
         }
-        status = TextView(context).apply {
+        fun label(size: Float) = TextView(context).apply {
             gravity = Gravity.CENTER
-            setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText))
-            textSize = 16f
-            setPadding(0, dp(12), 0, dp(4))
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, size)
+            setPadding(dp(12), 0, dp(12), 0)
         }
-        detail = TextView(context).apply {
-            gravity = Gravity.CENTER
-            setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText))
-            textSize = 14f
-            setPadding(0, dp(6), 0, dp(18))
-        }
-        root.addView(title, LinearLayout.LayoutParams(-1, -2))
-        root.addView(status, LinearLayout.LayoutParams(-1, -2))
-        root.addView(detail, LinearLayout.LayoutParams(-1, -2))
+        val compact = context.resources.configuration.screenHeightDp < 480
+        more = label(15f).apply { text = "Ещё ⋯"; minHeight = dp(48); setOnClickListener { showMore() } }
+        column.addView(more, LinearLayout.LayoutParams(-2, -2).apply { gravity = Gravity.END })
+        val stage = FrameLayout(context)
+        column.addView(stage, LinearLayout.LayoutParams(-1, 0, 1f))
+        avatar = BackupImageView(context)
+        val size = if (compact) 52 else 112
+        stage.addView(avatar, FrameLayout.LayoutParams(dp(size), dp(size), Gravity.CENTER))
         videoBox = FrameLayout(context)
-        root.addView(videoBox, LinearLayout.LayoutParams(-1, 0, 1f))
+        stage.addView(videoBox, FrameLayout.LayoutParams(-1, -1))
+        title = label(if (compact) 22f else 28f).apply { maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END }
+        status = label(16f).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+        detail = label(14f).apply { setTextColor(0xE0FFFFFF.toInt()); setPadding(0, dp(2), 0, dp(8)) }
+        column.addView(title); column.addView(status)
+        timer = Chronometer(context).apply {
+            gravity = Gravity.CENTER; setTextColor(Color.WHITE); setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16f)
+        }
+        column.addView(timer); column.addView(detail)
+        incoming = AcceptDeclineView(context).apply {
+            visibility = View.GONE
+            setListener(object : AcceptDeclineView.Listener {
+                override fun onAccept() { if (current?.phase == MaxCalls.Phase.RINGING) requestAccept() }
+                override fun onDecline() { MaxCalls.end(callId) }
+            })
+        }
+        column.addView(incoming, LinearLayout.LayoutParams(-1, dp(if (compact) 120 else 186)))
         controls = LinearLayout(context).apply {
             gravity = Gravity.CENTER
             orientation = LinearLayout.HORIZONTAL
         }
-        val controlScroll = HorizontalScrollView(context).apply {
-            isHorizontalScrollBarEnabled = false
-            clipToPadding = false
-            addView(controls, android.view.ViewGroup.LayoutParams(-2, -2))
+        repeat(4) {
+            val button = VoIPToggleButton(context, 52f)
+            buttons.add(button)
+            controls.addView(button, LinearLayout.LayoutParams(0, dp(84), 1f))
         }
-        root.addView(controlScroll, LinearLayout.LayoutParams(-1, -2))
+        column.addView(controls, LinearLayout.LayoutParams(-1, -2))
         fragmentView = root
         scope.launch {
             try {
@@ -107,69 +139,98 @@ class MaxCallFragment(private val callId: String, private val autoAccept: Boolea
     }
 
     private fun render(snapshot: MaxCalls.Snapshot) {
+        val previous = current?.phase
         current = snapshot
-        title.text = snapshot.title.ifBlank { snapshot.peerId.toString() }
+        val name = snapshot.title.ifBlank { if (snapshot.conference) "Конференция MAX" else "Собеседник MAX" }
+        title.text = name
+        val key = Triple(snapshot.peerId, name, if (!snapshot.conference) MaxContacts.get(snapshot.peerId)?.avatarUrl else null)
+        if (key != avatarKey) {
+            avatarKey = key
+            MaxImages.bindAvatar(avatar, key.first, key.second, key.third, 112)
+        }
         status.text = when (snapshot.phase) {
             MaxCalls.Phase.RINGING -> "Входящий звонок"
             MaxCalls.Phase.DIALING -> "Вызов…"
             MaxCalls.Phase.CONNECTING -> "Соединение…"
-            MaxCalls.Phase.ACTIVE -> "Звонок активен"
+            MaxCalls.Phase.ACTIVE -> ""
             MaxCalls.Phase.RECONNECTING -> "Восстанавливаем соединение…"
             MaxCalls.Phase.ENDED -> "Звонок завершён"
-            MaxCalls.Phase.FAILED -> "Не удалось соединиться"
+            MaxCalls.Phase.FAILED -> snapshot.problem?.takeIf { it.isNotBlank() } ?: "Не удалось соединиться"
         }
         detail.text = if (snapshot.conference) "Участники: ${snapshot.participants.size}"
             else if (snapshot.video) "Видеозвонок" else "Аудиозвонок"
-        showVideo(snapshot)
-        controls.removeAllViews()
-        if (snapshot.phase == MaxCalls.Phase.RINGING) {
-            releaseRenderers()
-            addControl("Отклонить", Color.rgb(205, 55, 55)) { MaxCalls.end(callId) }
-            addControl("Ответить", Color.rgb(40, 160, 90), ::requestAccept)
-            return
+        val ringing = snapshot.phase == MaxCalls.Phase.RINGING
+        val active = snapshot.phase == MaxCalls.Phase.ACTIVE
+        val terminal = snapshot.phase == MaxCalls.Phase.ENDED || snapshot.phase == MaxCalls.Phase.FAILED
+        incoming.visibility = if (ringing) View.VISIBLE else View.GONE
+        controls.visibility = if (ringing) View.GONE else View.VISIBLE
+        if (previous != snapshot.phase) {
+            if (ringing) incoming.setRetryMod(false) else incoming.stopAnimations()
+            if (active) {
+                if (startedAt == 0L) startedAt = SystemClock.elapsedRealtime()
+                timer.base = startedAt; timer.start()
+                backdrop.switchToCallConnected(root.width / 2, root.height / 2, previous != null)
+            } else timer.stop()
         }
-        if (snapshot.phase == MaxCalls.Phase.ENDED || snapshot.phase == MaxCalls.Phase.FAILED) {
-            if (snapshot.problem != null) status.text = snapshot.problem
-            AndroidUtilities.runOnUIThread({ if (!destroyed) finishFragment() }, 1000)
-            return
-        }
-        addControl(if (snapshot.microphone) "Микрофон" else "Без звука", null) {
-            MaxCalls.toggleMic(callId)
-        }
-        addControl(if (snapshot.speaker) "Громкая связь" else "Динамик", null) {
-            MaxCalls.toggleSpeaker(callId)
-        }
-        if (snapshot.phase == MaxCalls.Phase.ACTIVE) {
-            addControl(if (snapshot.camera) "Выключить камеру" else "Включить камеру", null) {
-                if (permissionGranted(Manifest.permission.CAMERA)) MaxCalls.toggleCamera(callId)
-                else requestCallPermission(Manifest.permission.CAMERA)
+        timer.visibility = if (active) View.VISIBLE else View.GONE
+        status.visibility = if (active) View.GONE else View.VISIBLE
+        more.visibility = if (active && (snapshot.camera || snapshot.conference)) View.VISIBLE else View.INVISIBLE
+        if (terminal) releaseRenderers() else showVideo(snapshot)
+        if (ringing) return
+        fun button(i: Int, icon: Int, text: String, description: String, selected: Boolean = false,
+                   cross: Boolean = false, red: Boolean = false, action: () -> Unit) {
+            buttons[i].apply {
+                visibility = View.VISIBLE
+                setData(icon, if (selected) Color.BLACK else Color.WHITE,
+                    if (red) 0xFFF01D2C.toInt() else if (selected) Color.WHITE else 0x55000000,
+                    text, cross, false)
+                contentDescription = description
+                setOnClickListener { if (!destroyed) action() }
             }
-            if (snapshot.camera) addControl("Сменить камеру", null) { MaxCalls.switchCamera(callId) }
         }
-        addControl("Завершить", Color.rgb(205, 55, 55)) { MaxCalls.end(callId) }
-        if (snapshot.conference && snapshot.phase == MaxCalls.Phase.ACTIVE) {
-            if (!snapshot.organizer) addControl("Поднять руку", null) {
+        if (terminal) {
+            buttons.take(3).forEach { it.visibility = View.GONE }
+            button(3, R.drawable.ic_close_white, "Закрыть", "Закрыть окно звонка") { finishFragment() }
+            if (snapshot.phase == MaxCalls.Phase.ENDED && previous != snapshot.phase)
+                AndroidUtilities.runOnUIThread({ if (!destroyed && current?.phase == MaxCalls.Phase.ENDED) finishFragment() }, 1000)
+            return
+        }
+        button(0, R.drawable.calls_speaker, "Динамик", if (snapshot.speaker) "Выключить громкую связь" else "Включить громкую связь", snapshot.speaker) { MaxCalls.toggleSpeaker(callId) }
+        if (active) button(1, R.drawable.calls_video, "Камера", if (snapshot.camera) "Выключить камеру" else "Включить камеру", snapshot.camera, !snapshot.camera) {
+            if (permissionGranted(Manifest.permission.CAMERA)) MaxCalls.toggleCamera(callId)
+            else requestCallPermission(Manifest.permission.CAMERA)
+        } else buttons[1].visibility = View.GONE
+        button(2, R.drawable.calls_unmute, "Микрофон", if (snapshot.microphone) "Выключить микрофон" else "Включить микрофон", !snapshot.microphone, !snapshot.microphone) { MaxCalls.toggleMic(callId) }
+        button(3, R.drawable.calls_decline, "Завершить", "Завершить звонок", red = true) { MaxCalls.end(callId) }
+    }
+
+    private fun showMore() {
+        val snapshot = current?.takeIf { it.phase == MaxCalls.Phase.ACTIVE } ?: return
+        val context = parentActivity ?: return
+        val options = mutableListOf<Pair<String, () -> Unit>>()
+        fun item(text: String, action: () -> Unit) { options.add(text to action) }
+        if (snapshot.camera) item("Сменить камеру") { MaxCalls.switchCamera(callId) }
+        if (snapshot.conference) {
+            if (snapshot.participants.isNotEmpty()) item("Участники · ${snapshot.participants.size}") { showParticipantsDialog(snapshot) }
+            if (!snapshot.organizer) item("Поднять руку") {
                 MaxCalls.participantCommand(callId, "raise-hand")
             }
-            addControl(if (snapshot.screenSharing) "Остановить показ" else "Показать экран", null) {
+            item(if (snapshot.screenSharing) "Остановить показ" else "Показать экран") {
                 if (snapshot.screenSharing) MaxCalls.setScreenSharing(callId, null)
                 else requestScreenCapture()
             }
             if (snapshot.organizer) {
-                addControl("Включить зал ожидания", null) { MaxCalls.participantCommand(callId, "enable-waiting-hall") }
-                addControl("Выключить зал ожидания", null) { MaxCalls.participantCommand(callId, "disable-waiting-hall") }
+                item("Включить зал ожидания") { MaxCalls.participantCommand(callId, "enable-waiting-hall") }
+                item("Выключить зал ожидания") { MaxCalls.participantCommand(callId, "disable-waiting-hall") }
                 snapshot.joinLink?.takeIf { it.isNotBlank() }?.let { link ->
-                    addControl("Поделиться ссылкой", null) { shareJoinLink(link) }
+                    item("Поделиться ссылкой") { shareJoinLink(link) }
                 }
             }
-            if (snapshot.video || snapshot.camera || snapshot.screenSharing || snapshot.videoSlots.isNotEmpty()) {
-                if (snapshot.participants.isNotEmpty()) {
-                    addControl("Участники · ${snapshot.participants.size}", null) {
-                        showParticipantsDialog(snapshot)
-                    }
-                }
-            } else showParticipants(snapshot)
         }
+        showDialog(org.telegram.ui.ActionBar.AlertDialog.Builder(context).setTitle("Действия")
+            .setItems(options.map { it.first }.toTypedArray()) { _, i ->
+                if (current?.phase == MaxCalls.Phase.ACTIVE) options.getOrNull(i)?.second?.invoke()
+            }.setNegativeButton("Закрыть", null).create())
     }
 
     private fun requestAccept() {
@@ -195,12 +256,14 @@ class MaxCallFragment(private val callId: String, private val autoAccept: Boolea
                 setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
                 setEnableHardwareScaler(true)
                 setMirror(true)
+                (this as? android.view.SurfaceView)?.setZOrderMediaOverlay(true)
             }
             localRenderer = local
             renderersMedia = media
             renderedVideoMids = null
             media.attachLocalRenderer(local)
         }
+        localRenderer?.visibility = if (snapshot.camera) View.VISIBLE else View.GONE
 
         val slots = snapshot.videoSlots.take(if (snapshot.conference) 4 else 1)
         val desiredMids = slots.mapTo(linkedSetOf()) { it.mid }
@@ -261,26 +324,6 @@ class MaxCallFragment(private val callId: String, private val autoAccept: Boolea
     private fun rendererEvents() = object : RendererCommon.RendererEvents {
         override fun onFirstFrameRendered() = Unit
         override fun onFrameResolutionChanged(videoWidth: Int, videoHeight: Int, rotation: Int) = Unit
-    }
-
-    private fun showParticipants(snapshot: MaxCalls.Snapshot) {
-        if (!::videoBox.isInitialized) return
-        videoBox.removeAllViews()
-        if (snapshot.participants.isEmpty()) return
-        val context = parentActivity ?: return
-        val panel = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-        snapshot.participants.forEach { participant ->
-            val name = participantName(snapshot, participant)
-            panel.addView(TextView(context).apply {
-                text = if (snapshot.organizer) "$name · нажмите для управления" else name
-                textSize = 14f
-                setPadding(dp(12), dp(10), dp(12), dp(10))
-                setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText))
-                if (snapshot.organizer) setOnClickListener { showParticipantActions(participant, name) }
-            })
-        }
-        videoBox.addView(android.widget.ScrollView(context).apply { addView(panel) },
-            FrameLayout.LayoutParams(-1, -1))
     }
 
     private fun showParticipantsDialog(snapshot: MaxCalls.Snapshot) {
@@ -356,7 +399,13 @@ class MaxCallFragment(private val callId: String, private val autoAccept: Boolea
     }
 
     override fun onBackPressed(invoked: Boolean): Boolean {
-        if (invoked) MaxCalls.end(callId)
+        if (current == null || current?.phase in listOf(MaxCalls.Phase.ENDED, MaxCalls.Phase.FAILED)) return true
+        if (invoked) parentActivity?.let { context ->
+            showDialog(org.telegram.ui.ActionBar.AlertDialog.Builder(context)
+                .setTitle("Завершить звонок?")
+                .setNegativeButton("Остаться", null)
+                .setPositiveButton("Завершить") { _, _ -> MaxCalls.end(callId) }.create())
+        }
         return false
     }
 
@@ -388,29 +437,6 @@ class MaxCallFragment(private val callId: String, private val autoAccept: Boolea
         if (::videoBox.isInitialized) videoBox.removeAllViews()
     }
 
-    private fun addControl(label: String, color: Int?, action: () -> Unit) {
-        val context = parentActivity ?: return
-        val button = TextView(context).apply {
-            text = label
-            gravity = Gravity.CENTER
-            textSize = 14f
-            setTextColor(Color.WHITE)
-            setPadding(dp(12), dp(12), dp(12), dp(12))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(28).toFloat()
-                setColor(color ?: Color.rgb(85, 95, 110))
-            }
-            setOnClickListener { if (!destroyed) action() }
-        }
-        controls.addView(button, LinearLayout.LayoutParams(-2, dp(52)).apply {
-            marginStart = dp(6)
-            marginEnd = dp(6)
-            topMargin = dp(4)
-            bottomMargin = dp(4)
-        })
-    }
-
     private fun permissionGranted(permission: String): Boolean {
         val activity = parentActivity ?: return false
         return Build.VERSION.SDK_INT < 23 || activity.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
@@ -425,6 +451,8 @@ class MaxCallFragment(private val callId: String, private val autoAccept: Boolea
 
     override fun onFragmentDestroy() {
         destroyed = true
+        if (::incoming.isInitialized) incoming.stopAnimations()
+        if (::timer.isInitialized) timer.stop()
         scope.cancel()
         releaseRenderers()
         super.onFragmentDestroy()

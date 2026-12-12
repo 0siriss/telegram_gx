@@ -7,6 +7,22 @@ def M(path, names): return "\n".join(keep(methods(path, names)))
 
 UI = ANDROID + ["androidx.recyclerview.widget.RecyclerView"]
 
+voip = "org.telegram.ui.Components.voip"
+write(voip, "AcceptDeclineView", """public class AcceptDeclineView extends View {
+    public AcceptDeclineView(Context context) { super(context); }
+    public interface Listener { void onAccept(); void onDecline(); }
+    public void setListener(Listener l) {} public void setRetryMod(boolean value) {} public void stopAnimations() {}
+}""", UI)
+write(voip, "VoIPBackgroundProvider", "public class VoIPBackgroundProvider {}")
+write(voip, "VoIpGradientLayout", """public class VoIpGradientLayout extends FrameLayout {
+    public VoIpGradientLayout(Context context, boolean black, VoIPBackgroundProvider provider) { super(context); }
+    public void switchToCalling() {} public void switchToCallConnected(int x, int y, boolean animated) {}
+}""", UI)
+write(voip, "VoIPToggleButton", """public class VoIPToggleButton extends FrameLayout {
+    public VoIPToggleButton(Context context, float diameter) { super(context); }
+    public void setData(int icon, int tint, int bg, String text, boolean cross, boolean animated) {}
+}""", UI)
+
 write("org.telegram.ui", "LaunchActivity",
       """public class LaunchActivity extends android.app.Activity {
     public static LaunchActivity instance;

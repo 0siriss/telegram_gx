@@ -888,10 +888,10 @@ index 4ed7e649..8d3936da 100644
      public static String SAFETYNET_KEY = "AIzaSyDqt8P-7F7CPCseMkOiVRgb1LY8RN1bvH8";
 diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/ConnectionKeepAliveService.java b/TMessagesProj/src/main/java/org/telegram/messenger/ConnectionKeepAliveService.java
 new file mode 100644
-index 00000000..cde15c8a
+index 000000000..dd7e7edb7
 --- /dev/null
 +++ b/TMessagesProj/src/main/java/org/telegram/messenger/ConnectionKeepAliveService.java
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,99 @@
 +package org.telegram.messenger;
 +
 +import android.app.PendingIntent;
@@ -916,6 +916,7 @@ index 00000000..cde15c8a
 +public class ConnectionKeepAliveService extends Service {
 +
 +    private static final int NOTIFICATION_ID = 7;
++    private boolean timedOut;
 +
 +    public static void start(Context context) {
 +        try {
@@ -940,6 +941,11 @@ index 00000000..cde15c8a
 +
 +    @Override
 +    public int onStartCommand(Intent intent, int flags, int startId) {
++        if (timedOut) {
++            // A start already queued when the timeout arrived must not revive this instance.
++            stopSelf();
++            return Service.START_NOT_STICKY;
++        }
 +        try {
 +            Intent contentIntent = new Intent(ApplicationLoader.applicationContext, LaunchActivity.class);
 +            contentIntent.addCategory(Intent.CATEGORY_LAUNCHER);
@@ -964,8 +970,19 @@ index 00000000..cde15c8a
 +            }
 +        } catch (Throwable e) {
 +            FileLog.e(e);
++            stopSelf();
 +        }
-+        return Service.START_STICKY;
++        return Service.START_NOT_STICKY;
++    }
++
++    @Override
++    public void onTimeout(int startId, int foregroundServiceType) {
++        timedOut = true;
++        // Android 15's dataSync budget applies to all starts, not just startId.
++        // Removing the notification alone does not satisfy the timeout contract.
++        // Do not schedule a restart: the budget resets when the user returns to the app.
++        stopSelf();
++        stopForeground(true);
 +    }
 +
 +    @Override

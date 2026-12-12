@@ -66,6 +66,9 @@ internal object MaxCalls : MaxClient.Listener {
         var signaling: MaxCallSignaling? = null
         var media: MaxCallMedia? = null
         var participant: Long? = null
+        var peerDeviceIdx = 0
+        var mediaReady = false
+        val incomingGate = MaxCallIncomingGate()
         var participants = emptyList<Long>()
         var sfu = false
         var sfuSession: Any? = null
@@ -257,8 +260,27 @@ internal object MaxCalls : MaxClient.Listener {
                     socket = connected
                     if (!valid(session)) return@launch
                     session.signaling = connected
+                    session.incomingGate.install(connected)
                     installed = true
                     coroutineScope {
+                        val wake = launch {
+                            if (!session.incoming) return@launch
+                            delay(1200)
+                            if (!valid(session) || session.signaling !== connected || session.initialConnection) return@launch
+                            val snapshot = state.value ?: return@launch
+                            try {
+                                connected.changeMedia(snapshot.microphone, snapshot.camera, snapshot.screenSharing)
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                return@launch
+                            }
+                            delay(1200)
+                            if (!valid(session) || session.signaling !== connected || session.initialConnection) return@launch
+                            // Blind accept wakes signaling only. Wait for connection's real
+                            // TURN configuration before constructing the media engine.
+                            acceptOnce(session, connected, requireMedia = false)
+                        }
                         val writer = launch {
                             for (command in session.outgoing) {
                                 if (valid(session)) command(connected)
@@ -269,6 +291,7 @@ internal object MaxCalls : MaxClient.Listener {
                                 if (valid(session)) onEvent(session, connected, event)
                             }
                         } finally {
+                            wake.cancel()
                             writer.cancel()
                         }
                     }
@@ -277,6 +300,7 @@ internal object MaxCalls : MaxClient.Listener {
                 } catch (_: Exception) {
                     // Signaling errors can include credentials. Present a local status instead.
                 } finally {
+                    socket?.let(session.incomingGate::close)
                     if (!installed || session.signaling === socket) {
                         session.signaling = null
                         socket?.close()
@@ -290,6 +314,17 @@ internal object MaxCalls : MaxClient.Listener {
         }
     }
 
+    private fun acceptOnce(session: Session, socket: MaxCallSignaling, requireMedia: Boolean = true) {
+        if (!valid(session) || session.signaling !== socket || (requireMedia && !session.mediaReady)) return
+        val snapshot = state.value ?: return
+        if (!session.incomingGate.admit(socket, !requireMedia || session.mediaReady)) return
+        send(session) { current ->
+            if (current === socket && session.signaling === socket && session.incomingGate.owns(socket)) {
+                current.accept(snapshot.microphone, snapshot.camera)
+            }
+        }
+    }
+
     private suspend fun onEvent(session: Session, socket: MaxCallSignaling, event: JSONObject) {
         when (event.optString("notification")) {
             "connection" -> {
@@ -297,6 +332,13 @@ internal object MaxCalls : MaxClient.Listener {
                 val connection = MaxCallSignaling.parseConnection(event, config.userId)
                 session.participants = connection.participants
                 session.participant = connection.peer
+                val peers = event.optJSONObject("conversation")?.optJSONArray("participants")
+                if (peers != null) for (index in 0 until peers.length()) {
+                    val peer = peers.optJSONObject(index) ?: continue
+                    if (peer.optLong("id") == session.participant) {
+                        session.peerDeviceIdx = MaxCallIncomingGate.device(peer)
+                    }
+                }
                 session.sfu = connection.topology == "SERVER"
                 update(session) { it.copy(participants = connection.participants.filterNot { id -> id == config.userId }) }
                 val participants = event.optJSONObject("conversation")?.optJSONArray("participants")
@@ -311,7 +353,7 @@ internal object MaxCalls : MaxClient.Listener {
                 session.initialConnection = true
                 ensureMedia(session, connection.iceServers.ifEmpty { config.iceServers })
                 if (!valid(session)) return
-                state.value?.let { socket.accept(it.microphone, it.camera) }
+                if (session.mediaReady) acceptOnce(session, socket)
                 if (session.sfu) allocateConsumer(session)
                 else if (session.caller || state.value?.conference == true) session.media?.createOffer()
                 if (!session.caller || session.sfu) update(session) { it.copy(phase = Phase.CONNECTING) }
@@ -325,6 +367,9 @@ internal object MaxCalls : MaxClient.Listener {
                 if (id > 0L && id != session.config?.userId) {
                     session.participants = (session.participants + id).distinct()
                     if (session.participant == null) session.participant = id
+                    if (session.participant == id) {
+                        session.peerDeviceIdx = MaxCallIncomingGate.updatedDevice(participant, session.peerDeviceIdx)
+                    }
                     collectParticipant(session, id, participant)
                     update(session) { it.copy(participants = session.participants.filterNot { id -> id == session.config?.userId }) }
                     flushLocal(session)
@@ -341,6 +386,9 @@ internal object MaxCalls : MaxClient.Listener {
             }
             "media-settings-changed" -> {
                 val id = event.optString("participantId").removePrefix("u").substringBefore(':').toLongOrNull() ?: return
+                if (session.participant == id) {
+                    session.peerDeviceIdx = MaxCallIncomingGate.updatedDevice(event, session.peerDeviceIdx)
+                }
                 collectParticipant(session, id, event)
                 publishLayout(session)
             }
@@ -380,8 +428,11 @@ internal object MaxCalls : MaxClient.Listener {
         data.optJSONObject("sdp")?.let {
             val sdp = it.optString("sdp").takeIf { value -> value.isNotBlank() } ?: return
             when (it.optString("type")) {
-                "offer" -> session.media?.createAnswer(sdp)
-                "answer" -> session.media?.setRemoteAnswer(sdp)
+                "offer", "answer" -> {
+                    if (session.media == null) session.incomingGate.remember(it.optString("type"), sdp)
+                    else if (it.optString("type") == "offer") session.media?.createAnswer(sdp)
+                    else session.media?.setRemoteAnswer(sdp)
+                }
             }
         }
         data.optJSONObject("candidate")?.let {
@@ -401,6 +452,10 @@ internal object MaxCalls : MaxClient.Listener {
         val listener = object : MaxCallMedia.Listener {
             private fun dispatch(action: () -> Unit) {
                 scope.launch { if (valid(session) && version == session.mediaVersion) action() }
+            }
+            override fun onReady() = dispatch {
+                session.mediaReady = true
+                session.signaling?.let { acceptOnce(session, it) }
             }
             override fun onLocalDescription(type: String, sdp: String) = dispatch {
                 if (session.sfu && type == "answer") sendSfuAnswer(session, sdp)
@@ -465,6 +520,9 @@ internal object MaxCalls : MaxClient.Listener {
             cameraInitiallyEnabled = snapshot.camera)
         if (!valid(session)) { media.close(); return }
         session.media = media
+        session.incomingGate.takeDescription()?.let { (type, sdp) ->
+            if (type == "offer") media.createAnswer(sdp) else media.setRemoteAnswer(sdp)
+        }
         media.setMicrophoneEnabled(snapshot.microphone)
         media.setSpeakerEnabled(snapshot.speaker)
         while (session.remoteIce.isNotEmpty()) {
@@ -475,19 +533,23 @@ internal object MaxCalls : MaxClient.Listener {
 
     private fun flushLocal(session: Session) {
         val peer = session.participant ?: return
+        val deviceIdx = session.peerDeviceIdx
         session.pendingDescription?.let { (type, sdp) ->
             session.pendingDescription = null
-            send(session) { it.transmitSdp(peer, type, sdp) }
+            send(session) { it.transmitSdp(peer, type, sdp, deviceIdx) }
             session.sentDescription = true
         }
         if (!session.sentDescription) return
         while (session.localIce.isNotEmpty()) {
             val (mid, line, candidate) = session.localIce.removeFirst()
-            send(session) { it.transmitCandidate(peer, candidate, mid.orEmpty(), line.toLong()) }
+            send(session) { it.transmitCandidate(peer, candidate, mid.orEmpty(), line.toLong(), deviceIdx) }
         }
     }
 
     private fun releaseMedia(session: Session) {
+        session.mediaReady = false
+        session.incomingGate.takeDescription()
+        session.peerDeviceIdx = 0
         session.mediaVersion++
         runCatching { session.media?.close() }
         session.media = null
@@ -720,6 +782,7 @@ internal object MaxCalls : MaxClient.Listener {
         // Transfer ownership before cancellation: the connection job must not close
         // this socket before the terminal command has been sent.
         val socket = session.signaling
+        socket?.let(session.incomingGate::close)
         val config = session.config
         session.signaling = null
         active = null

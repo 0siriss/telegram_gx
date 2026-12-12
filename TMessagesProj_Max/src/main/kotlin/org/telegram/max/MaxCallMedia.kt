@@ -56,6 +56,7 @@ class MaxCallMedia(
         fun onRemoteDataChannel(label: String, channel: org.webrtc.DataChannel) {}
         fun onRenegotiationNeeded() {}
         fun onVideoReady() {}
+        fun onReady() {}
         fun onFailure(error: String)
     }
 
@@ -108,6 +109,7 @@ class MaxCallMedia(
                 checkPermission(Manifest.permission.RECORD_AUDIO, "Microphone permission is required")
                 if (cameraEnabled) checkPermission(Manifest.permission.CAMERA, "Camera permission is required")
                 createPeer(iceServers, videoEnabled)
+                if (!closed.get()) listener.onReady()
             } catch (error: Exception) {
                 fail(error)
             } catch (_: LinkageError) {

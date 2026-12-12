@@ -22,6 +22,7 @@ import org.telegram.ui.LaunchActivity;
 public class ConnectionKeepAliveService extends Service {
 
     private static final int NOTIFICATION_ID = 7;
+    private boolean timedOut;
 
     public static void start(Context context) {
         try {
@@ -46,6 +47,11 @@ public class ConnectionKeepAliveService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        if (timedOut) {
+            // A start already queued when the timeout arrived must not revive this instance.
+            stopSelf();
+            return Service.START_NOT_STICKY;
+        }
         try {
             Intent contentIntent = new Intent(ApplicationLoader.applicationContext, LaunchActivity.class);
             contentIntent.addCategory(Intent.CATEGORY_LAUNCHER);
@@ -70,8 +76,19 @@ public class ConnectionKeepAliveService extends Service {
             }
         } catch (Throwable e) {
             FileLog.e(e);
+            stopSelf();
         }
-        return Service.START_STICKY;
+        return Service.START_NOT_STICKY;
+    }
+
+    @Override
+    public void onTimeout(int startId, int foregroundServiceType) {
+        timedOut = true;
+        // Android 15's dataSync budget applies to all starts, not just startId.
+        // Removing the notification alone does not satisfy the timeout contract.
+        // Do not schedule a restart: the budget resets when the user returns to the app.
+        stopSelf();
+        stopForeground(true);
     }
 
     @Override
